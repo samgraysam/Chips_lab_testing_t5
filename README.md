@@ -16,8 +16,11 @@ git push
 ```
 
 Requires Python 3.8+, `pip install pyvisa`, and Keysight IO Libraries.
-`pip install pyserial` is optional: it lets the survey name the COM port of
-the PYNQ-Z2.
+
+The chip (Kp, Ki, setpoint, OFF_EN, resets) is controlled by hand from the
+PYNQ GUI on a separate laptop. These scripts only drive the instruments. When a
+chip setting has to change, a script pauses, says exactly what to set in the
+GUI, and continues when you press Enter.
 
 ## Scripts
 
@@ -25,7 +28,7 @@ the PYNQ-Z2.
 |---|---|---|
 | `scripts/find_instruments.py` | Lists VISA addresses and their `*IDN?` replies | No |
 | `scripts/check_instruments.py` | Checks the four known instruments answer | No |
-| `scripts/bench_survey.py` | Identifies every instrument, reads its settings and readings (supply outputs, e-load, scope channels and WaveGen, DMM, any generator), looks for the PYNQ-Z2 and Vivado, and lists what the test plan still needs | No |
+| `scripts/bench_survey.py` | Identifies every instrument, reads its settings and readings (supply outputs, e-load, scope channels and WaveGen, DMM, any generator) and lists what the test plan still needs | No |
 | `scripts/benchlib.py` | Shared helpers: safe queries, instrument roles, `config/bench.json`, chip constants | - |
 
 `config/bench.json` maps each bench role to its VISA address. The survey fills

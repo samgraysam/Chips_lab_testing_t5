@@ -2,12 +2,15 @@ r"""
 bench_survey.py - first script of the Team 5 test plan.
 
 Finds every instrument on the bench, identifies it, reads its present
-settings and readings, looks for the PYNQ-Z2 and Vivado, and compares what it
-found with what the test plan needs:
+settings and readings, and compares what it found with what the test plan
+needs:
     * supply: VDD = 1.4 V on one output, a second output for the ADC input (T4)
     * two clocks: ADC_CLK and PWM_CLK (separate generator or the scope's WaveGen)
     * electronic load, DMM, 4-channel scope
-    * PYNQ-Z2 on USB, Vivado, and the pynq_chip_driver v5 code
+
+The chip itself (Kp, Ki, setpoint, OFF_EN, resets) is set by hand in the GUI on
+the separate laptop. These scripts never talk to the FPGA; test scripts pause
+and say what to set in the GUI, then continue when you press Enter.
 
 It is READ-ONLY. It never turns an output or input on or off and never changes
 a setpoint. Apart from queries, the only commands it sends are *CLS (to clear
@@ -431,7 +434,10 @@ def requirements(found, fpga, vdd):
                      f"Scope {sc[0]['idn']['model']} with {n} analog channels "
                      "(plan: HI_PWM, LO_PWM or VSW, VOUT, ARST)."))
 
-    # FPGA side ------------------------------------------------------------
+    rows.append(("INFO", "Chip settings are made by hand in the GUI on the separate laptop; "
+                         "test scripts will pause and tell you what to set."))
+
+    # FPGA side (only with --fpga) -----------------------------------------
     if fpga is not None:
         if fpga["ftdi"]:
             ports = ", ".join(p.get("port") or p.get("description", "") for p in fpga["ftdi"])
@@ -499,7 +505,9 @@ def main():
     ap.add_argument("--measure-scope", action="store_true",
                     help="measure avg, p-p and frequency on the displayed scope channels "
                          "(adds those measurements to the scope screen)")
-    ap.add_argument("--no-fpga", action="store_true", help="skip the PYNQ / Vivado checks")
+    ap.add_argument("--fpga", action="store_true",
+                    help="also look for a PYNQ-Z2 / Vivado on THIS computer (normally the "
+                         "chip GUI runs on a separate laptop)")
     ap.add_argument("--write-config", action="store_true",
                     help="replace addresses in config/bench.json with the ones found")
     ap.add_argument("--vdd", type=float, default=bl.VDD_NOMINAL, help="planned VDD (default 1.4)")
@@ -572,7 +580,7 @@ def main():
         out(f"--- NO ANSWER: {f['address']}\n    {f['error']}\n")
 
     fpga = None
-    if not args.no_fpga:
+    if args.fpga:
         fpga = survey_fpga()
         out("--- PYNQ-Z2 / Vivado")
         for p in fpga["ftdi"]:
