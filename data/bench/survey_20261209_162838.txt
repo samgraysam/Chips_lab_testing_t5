@@ -1,0 +1,62 @@
+Team 5 bench survey  20261209_162838
+VISA library: Visa Library at C:\windows\system32\visa32.dll
+
+8 VISA address(es) to probe (2 serial port(s) skipped; --serial probes them)
+
+==============================================================================
+INSTRUMENTS
+==============================================================================
+--- SUPPLY: Keysight Technologies E36441A  (s/n CN65220167)
+    address: USB0::0x2A8D::0xCC04::CN65220167::INSTR
+    output 1: off  set 0 V / limit 1 A   reads 835.3 uV, -442.7 uA, OVP 35.2 V, OCP off
+    output 2: off  set 0 V / limit 1 A   reads 1.233 mV, -495.5 uA, OVP 35.2 V, OCP off
+    output 3: off  set 0 V / limit 1 A   reads -320.3 uV, -250.8 uA, OVP 35.2 V, OCP off
+    output 4: off  set 0 V / limit 1 A   reads 708.2 uV, -388.6 uA, OVP 35.2 V, OCP off
+
+--- GENERATOR: Agilent Technologies 33510B  (s/n MY62003835)
+    address: USB0::0x0957::0x2607::MY62003835::INSTR
+    33510B CH1: off  SIN 1 kHz, high 50 mV, low -50 mV, load 50 ohm, duty 50.0%, max for this function 20 MHz
+
+--- DMM: Keysight Technologies 34461A  (s/n MY64026498)
+    address: USB0::0x2A8D::0x1301::MY64026498::INSTR
+    config "VOLT +1.00000000E-01,+1.00000000E-07", terminals FRON, trigger IMM
+    reading: -0.00124868255
+
+--- NO ANSWER: USB0::0x2A8D::0x1301::MY64026673::0::INSTR
+    could not open: VI_ERROR_NCIC (-1073807264): The interface associated with this session is not currently the controller in charge.
+
+--- NO ANSWER: USB0::0x2A8D::0x17B6::MY65060131::0::INSTR
+    could not open: VI_ERROR_NCIC (-1073807264): The interface associated with this session is not currently the controller in charge.
+
+--- NO ANSWER: USB0::0x2A8D::0x3802::MY61001504::0::INSTR
+    could not open: VI_ERROR_NCIC (-1073807264): The interface associated with this session is not currently the controller in charge.
+
+--- NO ANSWER: USB0::0x2A8D::0x3802::MY61001504::INSTR
+    could not open: VI_ERROR_NCIC (-1073807264): The interface associated with this session is not currently the controller in charge.
+
+--- NO ANSWER: USB0::0x2A8D::0x17B6::MY65060131::INSTR
+    could not open: VI_ERROR_NCIC (-1073807264): The interface associated with this session is not currently the controller in charge.
+
+--- PYNQ-Z2 / Vivado
+    no FTDI USB device seen
+    Vivado: C:\Xilinx\Vivado\2020.2\bin\vivado.bat
+    pynq_chip_driver: not found
+    build folder ~/pynq_chip_driver_build: no
+
+==============================================================================
+WHAT THE TEST PLAN NEEDS
+==============================================================================
+[OK     ] Supply E36441A has 4 outputs: one for VDD = 1.4 V, one for the ADC test input (T4).
+[CHECK  ] No supply output is set to 1.4 V yet (the T0 script will set it).
+[CHECK  ] 1 clock output(s) found: 33510B CH1.
+[INFO   ] 33510B CH1 at 1 kHz: as PWM_CLK -> fsw 1.953 Hz, inductor ripple ~8.1e+04 A p-p at D = 0.5 (too high for 2.2 uH: only with the inductor disconnected); as ADC_CLK -> PI update 45.45 Hz.
+[INFO   ] Switching frequency = PWM_CLK / 512: 100 kHz needs 51.2 MHz, 250 kHz needs 128 MHz, 1 MHz needs 512 MHz.
+[MISSING] Electronic load.
+[OK     ] DMM 34461A.
+[MISSING] Oscilloscope.
+[MISSING] PYNQ-Z2 not seen on USB (no FTDI 0403 device). Plug in its USB cable and power it on.
+[OK     ] Vivado: C:\Xilinx\Vivado\2020.2\bin\vivado.bat
+[CHECK  ] pynq_chip_driver (gui_v5/chip_backends.py) not found in Documents or next to this repo. Set the PYNQ_CHIP_DRIVER environment variable to its folder.
+
+config/bench.json: added generator: 33510B at USB0::0x0957::0x2607::MY62003835::INSTR; config lists eload at USB0::0x2A8D::0x3802::MY61001504::INSTR, but it did not answer; config lists scope at USB0::0x2A8D::0x17B6::MY65060131::INSTR, but it did not answer
+Saved data\bench\survey_20261209_162838.json and survey_20261209_162838.txt

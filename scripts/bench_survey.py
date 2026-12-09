@@ -178,19 +178,19 @@ def survey_dmm(inst, model):
 
 def survey_generator(inst, model):
     cache = set()
-    n = bl.trailing_digit_count(model, 1)
-    if n > 2:
-        n = 1  # 33210A/33220A/33250A end in 0 -> treated as single-channel
     d = {"channels": []}
-    for ch in range(1, n + 1):
+    # Probe channels instead of trusting the model number (33510B is 2-channel).
+    for ch in (1, 2):
         src = f"SOUR{ch}:"
         func = inst.q(src + "FUNC?", timeout_ms=OPT)
         outp = f"OUTP{ch}"
-        if func is None and ch == 1:      # single-channel syntax
+        if func is None and ch == 1:      # single-channel syntax (33210A, 33220A)
             src, outp = "", "OUTP"
             func = inst.q("FUNC?")
+        if func is None:
+            break
         d["channels"].append({
-            "name": f"{model} CH{ch}",
+            "name": f"{model} CH{ch}" if src else model,
             "on": bl.onoff(inst.q(outp + "?")),
             "function": func,
             "freq": bl.num(inst.q(src + "FREQ?")),
