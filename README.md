@@ -1,0 +1,40 @@
+# Chips lab testing, Team 5
+
+PyVISA scripts for measuring the Team 5 buck converter chip. Scripts are
+written on the laptop, pushed here, and run on the lab computer that is
+connected to the instruments. Each run saves its data under `data/` so it can
+be pushed back for analysis.
+
+## Workflow on the lab computer
+
+```
+git pull
+python scripts\bench_survey.py
+git add data config
+git commit -m "bench survey"
+git push
+```
+
+Requires Python 3.8+, `pip install pyvisa`, and Keysight IO Libraries.
+`pip install pyserial` is optional: it lets the survey name the COM port of
+the PYNQ-Z2.
+
+## Scripts
+
+| Script | What it does | Changes instrument settings? |
+|---|---|---|
+| `scripts/find_instruments.py` | Lists VISA addresses and their `*IDN?` replies | No |
+| `scripts/check_instruments.py` | Checks the four known instruments answer | No |
+| `scripts/bench_survey.py` | Identifies every instrument, reads its settings and readings (supply outputs, e-load, scope channels and WaveGen, DMM, any generator), looks for the PYNQ-Z2 and Vivado, and lists what the test plan still needs | No |
+| `scripts/benchlib.py` | Shared helpers: safe queries, instrument roles, `config/bench.json`, chip constants | - |
+
+`config/bench.json` maps each bench role to its VISA address. The survey fills
+in missing roles; `--write-config` replaces addresses that changed.
+
+## Safety rules for every test script
+
+- Current limits are set before any output turns on.
+- The e-load turns off first and the supply last, on normal exit and on errors.
+- A run stops if the input current or VOUT leaves its limits.
+- VDD is 1.4 V. Nothing driving the chip (supply outputs or clock levels) goes
+  above VDD.

@@ -1,0 +1,7 @@
+{
+  "supply": {"address": "USB0::0x2A8D::0xCC04::CN65220167::INSTR", "model": "E36441A"},
+  "eload": {"address": "USB0::0x2A8D::0x3802::MY61001504::INSTR", "model": "EL34143A"},
+  "scope": {"address": "USB0::0x2A8D::0x17B6::MY65060131::INSTR", "model": "MSO-X 4024G"},
+  "dmm": {"address": "USB0::0x2A8D::0x1301::MY64026498::INSTR", "model": "34461A"},
+  "generator": null
+}
