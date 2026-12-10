@@ -11,10 +11,12 @@ Chip GUI v3.5 on the laptop (Board over USB):
     PROG_LOAD period 10 us (the chip syncs PROG_LOAD to ADC_CLK, so at
     1 MHz ADC_CLK the 1 us default is too short), OFF_EN HIGH.
     OFF_EN HIGH makes the controller use OFF_DATA instead of the ADC. A
-    constant level on OFF_DATA gives code 0 (low) or 255 (high); in between
-    is not a valid logic level and is never used. v3.5 can only hold
-    OFF_DATA low, so this script drives it from a supply output instead
-    (--offdata-ch, default 2): 0 V = code 0, VDD = code 255. ARST follows PYNQ switch SW0 (down = reset) and
+    constant level on OFF_DATA gives an all-0 or all-1 code; in between is
+    not a valid logic level and is never used. v3.5 can only hold OFF_DATA
+    low, so this script drives it from a supply output (--offdata-ch,
+    default 2). On the bench, high duty only appeared with OFF_DATA at
+    1.4 V, so the main sweep uses 1.4 V (--main-od high) and a few points
+    use 0 V; the analysis works out the code and error sign from the data. ARST follows PYNQ switch SW0 (down = reset) and
     reloads the chip's default Kp/Ki/setpoint, so SW0 is only used BEFORE
     programming, never after. Reset loads Kp 18 / Ki 2, so each new setting
     is: PID_FRZ HIGH, SW0 down/up, program, PID_FRZ LOW. PID_FRZ stops both the
@@ -29,7 +31,7 @@ Probes:
     DMM on the 1.4V test point. Supply output 1 to J1 and J2.
     Supply output 2 (+) through a 1 kohm series resistor to the OFF_DATA
     test point (chip side of JP7), (-) to a board ground test point.
-    With --offdata-ch 0 the GUI drives OFF_DATA (JP7 fitted, code 0 only).
+    With --offdata-ch 0 the GUI drives OFF_DATA low (JP7 fitted, low-level points only).
     Generator CH1 -> carrier J11 (ADC_CLK), CH2 -> carrier J9 (PWM_CLK).
 
 Phases (each can be run alone with --phase; every run starts with the power-up):
@@ -71,15 +73,17 @@ ADC_CLK = 1e6          # Hz  -> PI update 45.5 kHz
 PWM_CLK = 20e6         # Hz  -> fsw 39.06 kHz
 VDD_CH = 1
 
-KPS = [1, 2, 4, 8]
+# The main sweep runs with OFF_DATA at the level that gives a large positive error
+# (bench experience: high duty only with OFF_DATA = 1.4 V), set by --main-od.
+# A few points at the other level show zero / negative error. The analysis works out
+# from the data which code each level acts as and the sign of the error.
+KPS = [2, 8, 32, 128]          # wide, because the gain scaling (any bit shift) is unknown
 SETPOINTS = [32, 64, 128, 192, 255]
-EXTRA = [  # OFF_DATA high (code 255): zero error and negative error at each Kp
-    {"kp": kp, "ki": 0, "sp": sp, "od": 1} for kp in KPS for sp in (255, 128)
-]
-OD_LOW, OD_HIGH = 0.0, VDD   # V on OFF_DATA for code 0 / code 255
+OTHER_POINTS = [(8, 255), (8, 128), (128, 255), (128, 128)]   # (Kp, setpoint) at the other level
+OD_LOW, OD_HIGH = 0.0, VDD   # V on OFF_DATA, low / high level
 OD_ILIM = 0.100              # A, current limit on the OFF_DATA output
 OD_I_ABORT = 0.001           # A, a CMOS input draws ~0; more means JP7 still fitted or a short
-FREQ_POINT = {"kp": 4, "ki": 0, "sp": 128, "od": 0}
+FREQ_POINT = {"kp": 8, "ki": 0, "sp": 128}
 PWM_CLKS = [1e6, 5e6, 20e6]
 KIS = [1, 2, 4]
 RAMP_SP = 128
@@ -144,10 +148,11 @@ class Run:
                                                   self.b["scope"], self.b["dmm"])
         self.points = self.out / "points.csv"
         self.od_on, self.od_level = False, 0
+        self.main_od = 1 if args.main_od == "high" and args.offdata_ch else 0
         meta = {"test": "test1_digital_control", "dry_run": self.dry,
                 "settings": {"VDD": VDD, "I_LIMIT": I_LIMIT, "ADC_CLK": ADC_CLK, "PWM_CLK": PWM_CLK},
                 "instruments": {k: v.idn for k, v in self.b.items()},
-                "start_signal": args.start_signal, "offdata_ch": args.offdata_ch,
+                "start_signal": args.start_signal, "offdata_ch": args.offdata_ch, "main_od": args.main_od,
                 "od_levels_v": [OD_LOW, OD_HIGH]}
         (self.out / "run.json").write_text(json.dumps(meta, indent=2))
         print(f"Saving to {self.out}")
@@ -177,10 +182,10 @@ class Run:
         self.od_on, self.od_level = True, 0
         time.sleep(0.3)
         self.check_od()
-        print(f"OFF_DATA driven by supply output {ch}: {OD_LOW:.2f} V (code 0)")
+        print(f"OFF_DATA driven by supply output {ch}: {OD_LOW:.2f} V")
 
     def set_od(self, level):
-        """level 0 -> code 0, 1 -> code 255."""
+        """level 0 -> 0 V, 1 -> VDD."""
         if not self.args.offdata_ch:
             return
         self.od_start()
@@ -191,7 +196,7 @@ class Run:
         self.od_level = level
         time.sleep(0.3)
         self.check_od()
-        print(f"Script set OFF_DATA = {volts:.2f} V (code {255 if level else 0})")
+        print(f"Script set OFF_DATA = {volts:.2f} V")
 
     def check_od(self):
         v, i = self.sup.read(self.args.offdata_ch)
@@ -312,31 +317,26 @@ class Run:
         dtxt = f"{duty:.3f} % (count {duty*5.12:.1f})" if duty is not None else "no edges (0 or 100 %?)"
         ftxt = f"{fr/1e3:.3f} kHz" if fr else "?"
         print(f"  duty {dtxt}, fsw {ftxt}, VDD {fmt(vd, 1, 'V', 4)}, I {fmt(i, 1e3, 'mA', 2)}")
-        err = (s.get("sp") or 0) - (255 if s.get("od") else 0)
-        if (phase == "prop" and duty is not None and duty > 95 and (s.get("ki") or 0) == 0
-                and (s.get("kp") or 0) * err <= 64):
-            print("  WARNING: duty is near 100 % for a small Kp x error. The integrator was not at zero:\n"
-                  "  check that PID_FRZ was HIGH before SW0 and stayed HIGH until after PROG_LOAD.\n"
-                  "  To redo it: q, then rerun with --phase prop --start-step N (N = this step).\n"
-                  "  If it happens again, send the run folder.")
         if fr and abs(fr - row["pwm_clk"] / 512) / (row["pwm_clk"] / 512) > 0.02:
             print("  NOTE: switching frequency is not PWM_CLK/512. Check the PWM_CLK cable.")
 
     def phase_prop(self):
         print("\n--- Proportional sweep (Ki = 0) ---")
-        steps = [{"kp": kp, "ki": 0, "sp": sp, "od": 0} for kp in KPS for sp in SETPOINTS] + EXTRA
+        main = self.main_od
+        steps = ([{"kp": kp, "ki": 0, "sp": sp, "od": main} for kp in KPS for sp in SETPOINTS]
+                 + [{"kp": kp, "ki": 0, "sp": sp, "od": 1 - main} for kp, sp in OTHER_POINTS])
         for n, s in enumerate(steps, 1):
             if n < self.args.start_step:
                 continue
             text = f"[Proportional {n}/{len(steps)}] " + gui_text(s)
-            if s.get("od") and self.args.offdata_ch:
-                self.set_od(1)
-                text += f"\n(Code 255: error = {s['sp'] - 255}.)"
-            elif s.get("od"):
-                text = (f"[Proportional {n}/{len(steps)}] OPTIONAL (code 255): run without --offdata-ch 0 "
-                        "to have the script drive OFF_DATA high. Type s to skip.\n" + gui_text(s))
-            else:
-                self.set_od(0)
+            lvl = "HIGH (1.4 V)" if s["od"] else "LOW (0 V)"
+            if self.args.offdata_ch:
+                self.set_od(s["od"])
+                text += f"\n(OFF_DATA {lvl}, set by the script" + (
+                    "; this is a zero / negative error point.)" if s["od"] != main else ".)")
+            elif s["od"]:
+                text = (f"[Proportional {n}/{len(steps)}] needs OFF_DATA HIGH, which only the supply can do "
+                        "(run without --offdata-ch 0). Type s to skip.\n" + gui_text(s))
             used = ask(text, None, self.dry)
             if used is None:
                 continue
@@ -345,11 +345,11 @@ class Run:
 
     def phase_freq(self):
         print("\n--- Switching frequency and dead time ---")
-        self.set_od(0)
+        self.set_od(self.main_od)
         used = ask("[Frequency] " + gui_text(FREQ_POINT), None, self.dry)
         if used is None:
             return
-        s = {**FREQ_POINT, **used}
+        s = {**FREQ_POINT, "od": self.main_od, **used}
         for n, f in enumerate(PWM_CLKS, 1):
             print(f"PWM_CLK = {f/1e6:g} MHz (fsw should be {f/512/1e3:.3f} kHz)")
             self.gen.set_freq(2, f)
@@ -361,11 +361,11 @@ class Run:
 
     def phase_integral(self):
         print("\n--- Integral ramps ---")
-        self.set_od(0)
+        self.set_od(self.main_od)
         for n, ki in enumerate(KIS, 1):
             if n < self.args.start_step:
                 continue
-            s = {"kp": 0, "ki": ki, "sp": RAMP_SP, "od": 0}
+            s = {"kp": 0, "ki": ki, "sp": RAMP_SP, "od": self.main_od}
             tdiv = RAMP_TDIV
             while True:
                 used = ask(f"[Integral {n}/{len(KIS)}] Clear the integrator and program:\n"
@@ -413,7 +413,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="no instruments; walk through the flow")
     ap.add_argument("--phase", choices=["all", "power", "prop", "freq", "integral"], default="all")
     ap.add_argument("--offdata-ch", type=int, default=2, choices=[0, 2, 3, 4],
-                    help="supply output driving OFF_DATA (JP7 removed); 0 = GUI drives it (code 0 only)")
+                    help="supply output driving OFF_DATA (JP7 removed); 0 = GUI holds it low (JP7 fitted)")
+    ap.add_argument("--main-od", choices=["high", "low"], default="high",
+                    help="OFF_DATA level for the main sweep, freq check and ramps (default high = 1.4 V)")
     ap.add_argument("--no-analyze", action="store_true", help="skip the figures at the end")
     ap.add_argument("--start-step", type=int, default=1, help="resume a phase at this step")
     ap.add_argument("--n-cycles", type=int, default=100, help="cycles averaged per duty point")

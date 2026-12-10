@@ -168,7 +168,7 @@ class Analysis:
             kp, sp = fnum(r.get("kp")), fnum(r.get("sp"))
             if kp is None or sp is None:
                 continue
-            code = 255 if str(r.get("off_data")) in ("1", "1.0", "True") else 0
+            od = 1 if str(r.get("off_data")) in ("1", "1.0", "True") else 0
             duty, src = fnum(r.get("duty_pct")), "scope"
             if duty is None:  # no edges: 0 % or 100 %; read it from the raw record
                 w = load_wave(self.run / f"{r['files']}_CH1")
@@ -176,13 +176,18 @@ class Analysis:
                     duty, src = 100 * float(np.mean(w[1] > threshold(w[1], self.vdd / 2))), "raw"
             if duty is None:
                 continue
-            pts.append({"step": int(float(r["step"])), "kp": kp, "sp": sp, "code": code,
-                        "error": sp - code, "duty_pct": duty, "count": duty / 100 * STEPS,
+            pts.append({"step": int(float(r["step"])), "kp": kp, "sp": sp, "off_data": od,
+                        "duty_pct": duty, "count": duty / 100 * STEPS,
                         "duty_std": fnum(r.get("duty_std")), "src": src,
                         "freq_hz": fnum(r.get("freq_hz"))})
         if not pts:
             self.lines.append("Proportional sweep: no points found.\n")
             return None
+        self.mapping = self.pick_mapping(pts)
+        ch, sg = self.mapping["code_high"], self.mapping["sign"]
+        for p in pts:
+            p["code"] = ch if p["off_data"] else 255 - ch
+            p["error"] = float(sg * (p["sp"] - p["code"])) or 0.0   # no "-0"
         kps = sorted({p["kp"] for p in pts})
         fits = {}
         for kp in kps:
@@ -207,6 +212,8 @@ class Analysis:
             g, b = np.linalg.lstsq(X, np.array([p["count"] for p in sel]), rcond=None)[0]
             self.summary["global_law"] = {"g_counts_per_kp_lsb": float(g), "offset_counts": float(b)}
         self.summary["prop_fits"] = {str(k): v for k, v in fits.items()}
+        self.summary["off_data_mapping"] = self.mapping
+        self.lines.append(f"Code and error sign from the data: {self.mapping['text']}")
         self.lines.append("Proportional sweep (Ki = 0), duty count = slope x error + offset, fit on unsaturated points:")
         for kp in kps:
             f = fits.get(kp)
@@ -220,7 +227,7 @@ class Analysis:
                               f"{gl['offset_counts']:+.2f}")
         neg = [p for p in pts if p["error"] <= 0]
         if neg:
-            self.lines.append("  Zero / negative error (code 255): " + ", ".join(
+            self.lines.append("  Zero / negative error: " + ", ".join(
                 f"Kp {p['kp']:g} err {p['error']:+.0f} -> {p['count']:.1f}" for p in neg))
         sat = [p for p in pts if p["count"] >= STEPS - 2]
         if sat:
@@ -228,6 +235,36 @@ class Analysis:
         self.lines.append("")
         self.pts, self.fits, self.kps = pts, fits, kps
         return True
+
+    @staticmethod
+    def pick_mapping(pts):
+        """Which code does each OFF_DATA level act as, and which way is the error taken?
+        Tries the four combinations and keeps the one where duty rises linearly from about
+        zero with positive error and stays near zero for zero or negative error."""
+        cands = [(0, 1, "OFF_DATA high acts as code 0 (low as 255); error = setpoint - code"),
+                 (255, 1, "OFF_DATA high acts as code 255 (low as 0); error = setpoint - code"),
+                 (255, -1, "OFF_DATA high acts as code 255 (low as 0); error = code - setpoint"),
+                 (0, -1, "OFF_DATA high acts as code 0 (low as 255); error = code - setpoint")]
+        if max(p["count"] for p in pts) < 3:
+            return {"code_high": 255, "sign": 1, "text": "undetermined (duty stayed near zero at every point); "
+                    "plotted assuming OFF_DATA high = code 255, error = setpoint - code", "score": None}
+        best = None
+        for ch, sg, text in cands:
+            score = 0.0
+            for kp in {p["kp"] for p in pts}:
+                grp = [(sg * (p["sp"] - (ch if p["off_data"] else 255 - ch)), p["count"]) for p in pts if p["kp"] == kp]
+                pos = [(e, c) for e, c in grp if e > 0 and c < STEPS - 2]
+                score += sum(max(c - 3, 0) ** 2 for e, c in grp if e <= 0)       # should be ~0 duty
+                if len({e for e, _ in pos}) >= 2:
+                    a, b = np.polyfit([e for e, _ in pos], [c for _, c in pos], 1)
+                    score += sum((c - (a * e + b)) ** 2 for e, c in pos) + b ** 2
+                    if a <= 0:
+                        score += 1e6
+                elif pos:
+                    score += 1e3
+            if best is None or score < best["score"]:
+                best = {"code_high": ch, "sign": sg, "text": text, "score": float(score)}
+        return best
 
     def plot_prop(self, ax):
         e = np.linspace(-255, 255, 1021)
@@ -237,20 +274,26 @@ class Analysis:
             if f:
                 y = np.clip(f["slope_counts_per_lsb"] * e + f["offset_counts"], 0, STEPS)
                 ax.plot(e, y, color=c, linewidth=2, zorder=2)
-            for code, face in ((0, c), (255, "white")):
-                sel = [p for p in self.pts if p["kp"] == kp and p["code"] == code]
+            for od, face in ((1, c), (0, "white")):
+                sel = [p for p in self.pts if p["kp"] == kp and p["off_data"] == od]
                 if sel:
                     ax.plot([p["error"] for p in sel], [p["count"] for p in sel], mk, color=c, mfc=face,
-                            mec=c, mew=1.5, ms=7, zorder=3, linestyle="none",
-                            label=f"Kp = {kp:g}" if code == 0 else None)
-        ax.set_xlim(-140, 265)
+                            mec=c, mew=1.5, ms=7, zorder=3, linestyle="none", label=f"Kp = {kp:g}")
+        xs = [p["error"] for p in self.pts]
+        ax.set_xlim(min(-20, min(xs) - 15), max(xs) + 10)
         ax.set_ylim(-10, STEPS + 30)
         ax.axhline(STEPS, color="#999999", linewidth=0.8, linestyle=":")
-        ax.text(-135, STEPS + 6, "100 % duty (512 counts)", fontsize=8, color=INK2)
-        ax.legend(frameon=False, fontsize=9, loc="upper left", bbox_to_anchor=(0, 0.95))
-        ax.text(0.02, 0.50, "filled: OFF_DATA low (code 0)\nopen: OFF_DATA high (code 255)\nlines: fit per Kp",
+        ax.text(0.01, STEPS + 6, "100 % duty (512 counts)", fontsize=8, color=INK2,
+                transform=ax.get_yaxis_transform())
+        h, l = ax.get_legend_handles_labels()
+        keep = {}
+        for hh, lab in zip(h, l):                          # one legend entry per Kp, filled marker first
+            keep.setdefault(lab, hh)
+        ax.legend(keep.values(), keep.keys(), frameon=False, fontsize=9, loc="upper left", bbox_to_anchor=(0, 0.95))
+        ax.text(0.02, 0.50, "filled: OFF_DATA high\nopen: OFF_DATA low\nlines: fit per Kp",
                 transform=ax.transAxes, ha="left", va="top", fontsize=8, color=INK2)
-        style(ax, "(a) Duty count vs error, Ki = 0", "Error = setpoint − code (LSB)", "Duty count (of 512)")
+        xl = "Error = code − setpoint (LSB)" if self.mapping["sign"] < 0 else "Error = setpoint − code (LSB)"
+        style(ax, "(a) Duty count vs error, Ki = 0", xl, "Duty count (of 512)")
 
     # -- Figure 8b --
     def ramps(self):
@@ -287,7 +330,10 @@ class Analysis:
                 a, b = np.polyfit(n_conv[m], cnt[m], 1)
                 r.update({"slope_counts_per_conv": float(a),
                           "rise_10_90_conv": float(0.8 * span / a) if a else None})
-                err = (fnum(st.get("sp")) or 0) - 0
+                m_ = getattr(self, "mapping", {"code_high": 255, "sign": 1})
+                od_ = 1 if str(st.get("od")) in ("1", "1.0", "True") else 0
+                code_ = m_["code_high"] if od_ else 255 - m_["code_high"]
+                err = m_["sign"] * ((fnum(st.get("sp")) or 0) - code_)
                 if ki and err:
                     r["slope_per_ki_per_error"] = float(a / (ki * err))
                 r["fit"] = (float(a), float(b), float(n_conv[m][0]), float(n_conv[m][-1]))
