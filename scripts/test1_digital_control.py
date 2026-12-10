@@ -32,7 +32,7 @@ Probes:
     With --offdata-ch 0 the GUI drives OFF_DATA (JP7 fitted, code 0 only).
     Generator CH1 -> carrier J11 (ADC_CLK), CH2 -> carrier J9 (PWM_CLK).
 
-Phases (each can be run alone with --phase):
+Phases (each can be run alone with --phase; every run starts with the power-up):
     power      VDD on, clocks on one at a time, quiescent current  (Check A)
     prop       Ki = 0, Kp x setpoint grid: duty, frequency, raw capture per point
     freq       PWM_CLK 1, 5, 20 MHz at one setting: fsw = PWM_CLK/512, dead time
@@ -413,12 +413,7 @@ def main():
     run = Run(args)
     power_off = True
     try:
-        if args.phase in ("all", "power"):
-            run.phase_power()
-        else:  # power must already be on from an earlier run
-            run.guard()
-            run.od_start()
-            run.scope_pwm_view()
+        run.phase_power()  # every run powers up the same safe way, so any phase can be resumed
         if args.phase in ("all", "prop"):
             run.phase_prop()
         if args.phase in ("all", "freq"):
