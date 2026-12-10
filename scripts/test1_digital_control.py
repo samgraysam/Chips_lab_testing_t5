@@ -16,8 +16,9 @@ Chip GUI v3.5 on the laptop (Board over USB):
     OFF_DATA low, so this script drives it from a supply output instead
     (--offdata-ch, default 2): 0 V = code 0, VDD = code 255. ARST follows PYNQ switch SW0 (down = reset) and
     reloads the chip's default Kp/Ki/setpoint, so SW0 is only used BEFORE
-    programming, never after. The controller is held with PID_FRZ HIGH and
-    started by clicking PID_FRZ to LOW.
+    programming, never after. Reset loads Kp 18 / Ki 2, so each new setting
+    is: PID_FRZ HIGH, SW0 down/up, program, PID_FRZ LOW. The freeze keeps the
+    default Ki from winding up the integrator before the new values load.
 Board state for this test:
     inductor OUT (W7-W8 wire removed), e-load disconnected,
     JP8 open (the generator drives ADC_CLK), JP1-JP6 fitted,
@@ -119,8 +120,11 @@ def ask(prompt, planned, dry):
 
 
 def gui_text(s):
-    return (f"In the GUI set:  Kp = {s['kp']}, Ki = {s['ki']}, Setpoint = {s['sp']}. "
-            "Press 'Send to shift register', then 'PROG_LOAD'. PID_FRZ LOW (running), OFF_EN HIGH.")
+    return ("In the GUI:\n"
+            "  1. PID_FRZ HIGH (frozen).\n"
+            "  2. PYNQ SW0 down, then up (reset; loads defaults Kp 18 / Ki 2, held by the freeze).\n"
+            f"  3. Kp = {s['kp']}, Ki = {s['ki']}, Setpoint = {s['sp']}: 'Send to shift register', then 'PROG_LOAD'.\n"
+            "  4. PID_FRZ LOW (running).  OFF_EN stays HIGH.")
 
 
 class Run:
@@ -264,7 +268,7 @@ class Run:
             "  1. Logic level OE: ON.  ADC_CLK: Off / External.  PROG_CLK: 1 MHz.  PROG_LOAD period: 10 us.\n"
             "  2. PID_FRZ HIGH (frozen).  OFF_EN HIGH.  (OFF_DATA in the GUI does nothing with JP7 out.)\n"
             "  3. PYNQ SW0 down, then up (resets the chip and clears the integrator).\n"
-            "From here on, do not touch SW0 until the integral phase tells you to.", None, self.dry)
+            "After this, only touch SW0 when a prompt says to.", None, self.dry)
 
     def measure_point(self, step, s, phase, extra=None):
         self.guard()
@@ -295,6 +299,12 @@ class Run:
         dtxt = f"{duty:.3f} % (count {duty*5.12:.1f})" if duty is not None else "no edges (0 or 100 %?)"
         ftxt = f"{fr/1e3:.3f} kHz" if fr else "?"
         print(f"  duty {dtxt}, fsw {ftxt}, VDD {fmt(vd, 1, 'V', 4)}, I {fmt(i, 1e3, 'mA', 2)}")
+        err = (s.get("sp") or 0) - (255 if s.get("od") else 0)
+        if (phase == "prop" and duty is not None and duty > 95 and (s.get("ki") or 0) == 0
+                and (s.get("kp") or 0) * err <= 64):
+            print("  WARNING: duty is near 100 % for a small Kp x error. The integrator probably kept\n"
+                  "  running while frozen (default Ki = 2 after reset), so Ki = 0 points are not clean.\n"
+                  "  Type q at the next prompt and send the run folder before continuing.")
         if fr and abs(fr - row["pwm_clk"] / 512) / (row["pwm_clk"] / 512) > 0.02:
             print("  NOTE: switching frequency is not PWM_CLK/512. Check the PWM_CLK cable.")
 
