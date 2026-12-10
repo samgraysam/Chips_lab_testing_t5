@@ -1,45 +1,49 @@
 r"""
-test2_adc.py - Test 2: SAR ADC transfer curve, DNL and INL, read through the duty cycle.
+test2_adc.py - Test 2: SAR ADC offset, gain, DNL and INL, read through the duty cycle.
 
-The ADC's 8-bit code has no pins, so it is read through the controller. Test 1
-measured the controller law exactly:
+Readout. The ADC's 8-bit code has no pins, so it is read through the controller.
+Test 1 measured the law exactly:
     c = min(floor(Kp x (setpoint - code) / 64), 511)
     HI_PWM on for c - 1 counts, LO_PWM off for c + 2 counts (of 512).
-With Kp = 64, Ki = 0, setpoint = 255 the /64 cancels, so c = 255 - code and
-every code has its own duty count. LO_PWM switches for every code (off 2 to
-257 counts), so it is the readout:
-    code = 255 - (LO off-time in counts - 2)
-HI_PWM is a cross-check (it is off for codes 254 and 255).
+With Ki = 0, setpoint = 255 and Kp = 128 (default; any Kp >= 64 works) every
+code gives its own duty: c = 2 x (255 - code). Each switching period is turned
+into one code:
+    HI_PWM on  -> c = HI on-counts + 1
+    HI_PWM off -> c = LO off-counts - 2   (codes next to 255)
+    code = 255 - c x 64 / Kp
+The script finds which scope channel is HI_PWM by its 2.8 V bootstrapped swing,
+so swapped probes are handled.
 
-The script steps supply output 2 across the ADC input (0 V to VDD), reads the
-true input with the DMM, takes one raw scope capture of about 50 switching
-periods per point and turns every period into a code. Near a transition the
-code flickers between two values; the fraction of periods at the upper code
-locates the transition to a fraction of an LSB. The sweep runs at ADC_CLK =
-1 MHz and again at 20 MHz. The GUI is set once at the start.
+Stages
+  1 check    0 V and VDD; stops if the ADC input source carries current (something
+             else on the board is driving the node) or the DMM does not follow.
+  2 coarse   0 V to VDD in 4 mV steps at ADC_CLK 1 MHz: where the codes run from
+             0 to 255 (bench: about 0.45 to 0.8 V), plus offset and gain.
+  3 fine     that window in the finest supply steps (asked 0.5 mV; the E36441A
+             lands about every 2 mV), at each ADC_CLK. Transitions from per-period
+             code histograms: offset, gain, INL, and DNL as far as the steps allow.
+  4 density  (--density) DNL and INL by the code-density method: the scope's
+             WaveGen sweeps a 1597 Hz triangle a little past both ends of the
+             window into a HIGH-IMPEDANCE input (the buffer input). Each capture
+             of 50 switching periods samples the whole range about twice, and the
+             code of every period is counted. 100 hits per code: DNL to about
+             0.1 LSB and INL to about 0.4 LSB; --density-hits 300 for ~0.25 LSB.
 
-Chip GUI v3.5 (Board over USB), once at the start:
-    Logic level OE ON, ADC_CLK "Off / External", PROG_CLK 1 MHz,
-    PROG_LOAD period 10 us, OFF_EN LOW (the ADC drives the controller).
-    PID_FRZ HIGH, SW0 down/up, program Kp 64 / Ki 0 / setpoint 255
-    (Send to shift register, then PROG_LOAD), PID_FRZ LOW.
-Board:
-    inductor OUT, e-load disconnected, JP8 open (generator drives ADC_CLK),
-    JP7 FITTED (the GUI holds OFF_DATA low; the ADC ignores it with OFF_EN low),
-    JP9 OPEN (VOUT divider off the ADC input), JP1-JP6 fitted.
-    Supply output 1 to J1 and J2 (VDD 1.4 V).
-    Supply output 2 (+) straight to the ADC_IN_CHIP test point, (-) to ground.
+Chip GUI v3.5 (Board over USB), once: OE ON, ADC_CLK Off/External, PROG_CLK
+1 MHz, PROG_LOAD 10 us, OFF_EN LOW, PID_FRZ HIGH, SW0 down/up, Kp 128 / Ki 0 /
+setpoint 255 (Send, then PROG_LOAD), PID_FRZ LOW.
+Board: inductor OUT, e-load off, JP7 IN, JP8 open, JP9 OPEN, JP1-JP6 fitted.
+    Supply output 1 to J1/J2. Supply output 2 (+) into the ADC input path, (-) to
+    ground: straight onto ADC_IN_CHIP only if nothing else drives that node,
+    otherwise into the buffer input. DMM on ADC_IN_CHIP (one VDD reading first).
     Generator CH1 -> J11 (ADC_CLK), CH2 -> J9 (PWM_CLK 20 MHz).
-    DMM on ADC_IN_CHIP (the script asks for one VDD reading first).
-Scope:
-    CH1 HI_PWM, CH2 LO_PWM, CH3 ADC_IN_CHIP, CH4 ADC_CLK.
+    Scope: HI_PWM and LO_PWM on CH1 and CH2 (either way round), CH3 ADC_IN_CHIP,
+    CH4 ADC_CLK. For --density: scope Gen Out into the buffer input instead of
+    supply output 2 (the script asks you to move it).
 
-Run:
-    python scripts\test2_adc.py --dry-run      (no instruments, simulated chip)
-    python scripts\test2_adc.py
-Data: data\test2\<date_time>\ (points.csv, run.json, raw captures every 32nd
-point, screenshots), then scripts\analyze_test2.py makes Figure 9 and zips
-the run to data\test2\<date_time>.zip, the file to send back.
+Run:   python scripts\test2_adc.py --dry-run
+       python scripts\test2_adc.py [--density] [--window 0.43 0.82] [--kp 128]
+Data:  data\test2\<date_time>\ ; analyze_test2.py makes Figure 9 and the zip.
 """
 
 import argparse
@@ -62,19 +66,26 @@ except ImportError:  # pragma: no cover
 VDD = 1.40
 I_LIMIT, I_ABORT, OVP = 0.400, 0.380, 1.60
 VDD_CH, ADC_CH = 1, 2
-ADC_ILIM = 0.100            # A on the ADC input output
+ADC_ILIM = 0.100            # A limit on the ADC input output
 ADC_OVP = 1.50              # V: the ADC input never goes above VDD
+ADC_I_MAX = 0.005           # A: a chip input draws ~0; more = something else drives the node
 PWM_CLK = 20e6              # Hz -> fsw 39.06 kHz, 1 count = 50 ns
-ADC_CLKS = [1e6, 20e6]      # one full sweep each
-KP, KI, SP = 64, 0, 255
-STEP_LSB = 0.25             # input step in LSB (1 LSB = VDD / 256 = 5.47 mV)
-PERIODS = 50                # switching periods per capture
-SETTLE_S = 0.05             # after each input step
-SAVE_EVERY = 32             # raw waveforms + screenshot every Nth point
-GUARD_EVERY = 25            # VDD / current check every Nth point
+ADC_CLKS = [1e6, 20e6]
+KI, SP = 0, 255
+COARSE_STEP = 0.004         # V
+FINE_STEP = 0.0005          # V asked; the supply's own resolution decides what lands
+WINDOW_PAD = 0.015          # V added each side of where the codes move
+PERIODS = 50                # switching periods per DC point
+DENSITY_HITS = 100          # target periods per code in the density test
+DENSITY_FREQ = 1597.0       # Hz triangle: ~2 sweeps of the range per 50-period capture, so every
+                            # capture samples the whole range (stratified). The ratio to the 39.06 kHz
+                            # switching matters: 1597 Hz checked in simulation (3907 Hz aliases badly)
+SETTLE_S = 0.05
+SAVE_EVERY = 32
+GUARD_EVERY = 25
 V_DIV = {1: 2.0, 2: 1.0, 3: 0.5, 4: 1.0}
-OFFSET = {1: -4.6, 2: -0.3, 3: 0.85, 4: 3.7}   # V at screen centre (CH3: 0-1.4 V in the band below LO_PWM)
-LABELS = {1: "HI_PWM", 2: "LO_PWM", 3: "ADC_IN_CHIP", 4: "ADC_CLK"}
+OFFSET = {1: -4.6, 2: -0.3, 3: 0.85, 4: 3.7}
+LABELS = {1: "PWM A", 2: "PWM B", 3: "ADC_IN_CHIP", 4: "ADC_CLK"}
 
 
 def fmt(x, scale=1, unit="", nd=3):
@@ -98,15 +109,12 @@ def ask(prompt, dry):
 
 def to_volts(data, meta):
     raw = np.frombuffer(data[: (len(data) // 2) * 2], dtype="<u2").astype(float)
-    v = (raw - meta["y_reference"]) * meta["y_increment"] + meta["y_origin"]
-    return v, meta["x_increment"]
+    return (raw - meta["y_reference"]) * meta["y_increment"] + meta["y_origin"], meta["x_increment"]
 
 
-def counts_per_period(v, dt, high=True):
-    """On-time (high=True) or off-time in counts for each whole switching period. A window one
-    period long holds exactly one on-time, so windows need no alignment to the edges."""
-    period = 512 / PWM_CLK
-    spp = period / dt
+def on_counts(v, dt):
+    """On-time in counts for each whole switching period (windows need no alignment)."""
+    spp = (512 / PWM_CLK) / dt
     n = int(len(v) // spp)
     if n < 1:
         return np.array([]), spp
@@ -114,35 +122,33 @@ def counts_per_period(v, dt, high=True):
     thr = (lo + hi) / 2 if hi - lo > 0.3 else 0.7
     idx = (np.arange(int(n * spp)) // spp).astype(int)
     frac = np.bincount(idx, weights=(v[: len(idx)] > thr).astype(float), minlength=n) / np.bincount(idx, minlength=n)
-    on = frac * 512
-    return (on if high else 512 - on), spp
+    return frac * 512, spp
 
 
 class Run:
     def __init__(self, args):
         self.args, self.dry = args, args.dry_run
-        if self.dry:  # simulated chip: fewer, shorter captures so a dry run takes a minute
-            ins._SIM_DPWM.update(on=True, periods=10, spc=8)
-            if args.step_lsb is None:
-                args.step_lsb = 2.0
-        if args.step_lsb is None:
-            args.step_lsb = STEP_LSB
+        if self.dry:
+            ins._SIM_DPWM.update(on=True, periods=PERIODS, spc=4, kp=args.kp, swap=True)
         self.out = bl.DATA_DIR / "test2" / (bl.run_stamp() + ("_dry" if self.dry else ""))
         self.out.mkdir(parents=True, exist_ok=True)
         self.rm, self.b = ins.open_bench(("supply", "generator", "scope", "dmm", "eload"), sim=self.dry)
         self.sup, self.gen, self.sc, self.dmm = (self.b["supply"], self.b["generator"],
                                                   self.b["scope"], self.b["dmm"])
         self.points = self.out / "points.csv"
-        self.adc_on = False
+        self.adc_on = self.wg_on = False
         self.vdd_dmm = None
+        self.hi_ch = None
         self.n = 0
+        self.window = tuple(args.window) if args.window else None
         print(f"Saving to {self.out}")
 
     def write_meta(self):
         meta = {"test": "test2_adc", "dry_run": self.dry,
                 "settings": {"VDD": VDD, "VDD_dmm": self.vdd_dmm, "PWM_CLK": PWM_CLK, "ADC_CLKS": self.args.clocks,
-                             "KP": KP, "KI": KI, "SP": SP, "STEP_LSB": self.args.step_lsb, "PERIODS": PERIODS},
-                "readout": "code = 255 - (LO_PWM off counts - 2); HI cross-check code = 255 - (HI on counts + 1)",
+                             "KP": self.args.kp, "KI": KI, "SP": SP, "PERIODS": PERIODS,
+                             "window": self.window, "hi_channel": self.hi_ch},
+                "readout": "c = HI on + 1 (HI on) or LO off - 2 (HI off); code = 255 - c * 64 / Kp",
                 "instruments": {k: v.idn for k, v in self.b.items()}}
         (self.out / "run.json").write_text(json.dumps(meta, indent=2))
 
@@ -153,6 +159,13 @@ class Run:
             raise ins.BenchError(f"supply current {i*1e3:.1f} mA is above {I_ABORT*1e3:.0f} mA")
         if v is not None and abs(v - VDD) > 0.05:
             raise ins.BenchError(f"VDD reads {v:.3f} V, expected {VDD} V")
+        if self.adc_on and not self.args.allow_current:
+            vs, i2 = self.sup.read(ADC_CH)
+            if i2 is not None and abs(i2) > ADC_I_MAX:
+                raise ins.BenchError(
+                    f"the ADC input source carries {i2*1e3:.1f} mA at {fmt(vs, 1, 'V', 3)}. A chip input draws "
+                    "almost nothing, so something else is driving that node (most likely the buffer output). "
+                    "Feed the buffer input instead, or disconnect the buffer output from ADC_IN_CHIP.")
 
     def adc_start(self):
         v, _ = self.sup.read(VDD_CH)
@@ -163,17 +176,18 @@ class Run:
         self.adc_on = True
 
     def set_input(self, volts):
-        volts = min(max(volts, 0.0), VDD)      # never above VDD
-        self.sup.set_volts(ADC_CH, volts)
+        self.sup.set_volts(ADC_CH, min(max(volts, 0.0), VDD))   # never above VDD
 
     def shutdown(self, power_off):
-        print("\nShutting down: PWM_CLK off, ADC_CLK off, ADC input to 0 V"
+        print("\nShutting down: PWM_CLK off, ADC_CLK off, WaveGen off, ADC input to 0 V"
               + (" and off, VDD off" if power_off else ""))
         steps = [lambda: self.gen.off(2), lambda: self.gen.off(1)]
+        if self.wg_on:
+            steps.append(self.sc.wgen_off)
         if self.adc_on:
             steps.append(lambda: self.sup.set_volts(ADC_CH, 0.0))
             if power_off:
-                steps.append(lambda: self.sup.off(ADC_CH))       # input off before VDD
+                steps.append(lambda: self.sup.off(ADC_CH))
         if power_off:
             steps.append(lambda: self.sup.off(VDD_CH))
         steps.append(self.sc.run)
@@ -190,7 +204,8 @@ class Run:
     def power_up(self):
         print("\n--- Power-up ---")
         if not self.dry:
-            print("Board: inductor out, JP7 IN, JP8 open, JP9 OPEN, supply output 2 straight to ADC_IN_CHIP.")
+            print("Board: inductor out, JP7 IN, JP8 open, JP9 OPEN. Supply output 2 into the ADC input path\n"
+                  "(straight onto ADC_IN_CHIP only if nothing else drives that node; otherwise the buffer input).")
             if input("Hookup checked against the list at the top of this script? (y/n) ").strip().lower() != "y":
                 raise Stop()
         self.b["eload"].off()
@@ -208,7 +223,6 @@ class Run:
         self.gen.on(2)
         time.sleep(0.5)
         self.guard()
-        # one accurate VDD reading: the ideal transfer curve is scaled to it
         if self.dry:
             ins._SIM_DPWM["dmm_on_adc"] = False
         ask("Put the DMM on the 1.4V test point (VDD) for one reading.", self.dry)
@@ -219,12 +233,12 @@ class Run:
         ask("Now move the DMM to the ADC_IN_CHIP test point and leave it there.", self.dry)
         self.write_meta()
 
-    def scope_view(self):
+    def scope_view(self, periods=PERIODS):
         sc = self.sc
         sc.high_res()
         for ch in (1, 2, 3, 4):
             sc.channel(ch, LABELS[ch], v_div=V_DIV[ch], offset=OFFSET[ch])
-        sc.timebase(PERIODS * (512 / PWM_CLK) / 10)
+        sc.timebase(periods * (512 / PWM_CLK) / 10)
         sc.trigger(2, 0.7, "NEGative", "AUTO")
         sc.run()
 
@@ -233,124 +247,216 @@ class Run:
             "  1. Logic level OE ON.  ADC_CLK: Off / External.  PROG_CLK 1 MHz.  PROG_LOAD period 10 us.\n"
             "  2. OFF_EN LOW (the on-chip ADC drives the controller).\n"
             "  3. PID_FRZ HIGH.  PYNQ SW0 down, then up.\n"
-            f"  4. Kp = {KP}, Ki = {KI}, Setpoint = {SP}: 'Send to shift register', then 'PROG_LOAD'.\n"
-            "  5. PID_FRZ LOW.\n"
+            f"  4. Kp = {self.args.kp}, Ki = {KI}, Setpoint = {SP}: 'Send to shift register', then 'PROG_LOAD'.\n"
+            "  5. PID_FRZ LOW  <- the duty stays frozen if this is missed.\n"
             "Nothing else changes in the GUI for the rest of the test.", self.dry)
 
-    # ---------------- one point ----------------
-    def measure(self, volts, adc_clk, save=False, sweep=""):
-        self.set_input(volts)
-        time.sleep(SETTLE_S)
-        vin = self.dmm.read()
-        offs, ons = [], []
-        for _ in range(20):   # the scope may return fewer periods than the screen shows: capture again
+    # ---------------- readout ----------------
+    def capture_codes(self, min_periods, max_captures=20, save_tag=None):
+        codes, spc = [], 0.0
+        for k in range(max_captures):
             self.sc.digitize([1, 2])
-            d2, m2 = self.sc.fetch(2)
             d1, m1 = self.sc.fetch(1)
-            v2, dt = to_volts(d2, m2)
-            v1, _ = to_volts(d1, m1)
-            o2, spp = counts_per_period(v2, dt, high=False)
-            o1, _ = counts_per_period(v1, dt, high=True)
-            offs.append(o2)
-            ons.append(o1)
-            if sum(len(x) for x in offs) >= PERIODS:
+            d2, m2 = self.sc.fetch(2)
+            v1, dt = to_volts(d1, m1)
+            v2, _ = to_volts(d2, m2)
+            if self.hi_ch is None:   # HI_PWM is the bootstrapped one: about 2.8 V high
+                p1, p2 = np.percentile(v1, 99), np.percentile(v2, 99)
+                self.hi_ch = 1 if p1 >= p2 else 2
+                if max(p1, p2) < 2.0:
+                    print(f"  note: neither PWM trace goes above 2 V ({p1:.2f}, {p2:.2f} V); "
+                          f"taking CH{self.hi_ch} as HI_PWM")
+                print(f"  HI_PWM is on CH{self.hi_ch}, LO_PWM on CH{3 - self.hi_ch}")
+                self.write_meta()
+            vh, vl = (v1, v2) if self.hi_ch == 1 else (v2, v1)
+            h, spp = on_counts(vh, dt)
+            lo_on, _ = on_counts(vl, dt)
+            n = min(len(h), len(lo_on))
+            h, lo_off = h[:n], 512 - lo_on[:n]
+            c = np.where(h >= 0.5, h + 1, np.clip(lo_off - 2, 0, None))
+            codes.append(np.clip(np.rint(SP - c * 64 / self.args.kp), 0, 255).astype(int))
+            spc = spp / 512
+            if save_tag and k == 0:
+                self.sc.save_waveforms([1, 2], str(self.out / save_tag), fetched={1: (d1, m1), 2: (d2, m2)})
+                self.sc.screenshot(self.out / f"{save_tag}.png")
+            if sum(len(x) for x in codes) >= min_periods:
                 break
-        off, on = np.concatenate(offs), np.concatenate(ons)
-        codes = np.clip(np.rint(255 - (off - 2)), 0, 255).astype(int)
-        codes_hi = 255 - (np.rint(on) + 1)
-        hist = np.bincount(codes, minlength=256) if codes.size else np.zeros(256, int)
-        nz = np.nonzero(hist)[0]
-        self.n += 1
-        tag = f"{sweep}_{self.n:04d}"
-        if save:
-            self.sc.save_waveforms([1, 2], str(self.out / tag), fetched={1: (d1, m1), 2: (d2, m2)})
-            self.sc.screenshot(self.out / f"{tag}.png")
-        valid_hi = on > 0.5   # HI_PWM is off for codes 254 and 255
-        vsup, isup = self.sup.read(ADC_CH) if sweep == "check" or self.n % GUARD_EVERY == 0 else (None, None)
-        row = {"sweep": sweep, "n": self.n, "adc_clk": adc_clk, "v_set": volts, "v_in": vin,
-               "v_supply2": vsup, "i_supply2": isup,
-               "periods": int(codes.size), "samples_per_count": spp / 512,
-               "code_mean": float(codes.mean()) if codes.size else None,
-               "code_std": float(codes.std()) if codes.size else None,
-               "code_mean_hi": float(codes_hi[valid_hi].mean()) if valid_hi.any() else None,
-               "hist": ";".join(f"{k}:{hist[k]}" for k in nz),
-               "files": tag if save else "", "time": time.time()}
+        return (np.concatenate(codes) if codes else np.array([], int)), spc
+
+    def log(self, row):
         new = not self.points.exists()
         with open(self.points, "a", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=row.keys())
+            w = csv.DictWriter(f, fieldnames=list(row.keys()))
             if new:
                 w.writeheader()
             w.writerow(row)
+
+    def measure(self, volts, adc_clk, stage, save=False):
+        self.set_input(volts)
+        time.sleep(SETTLE_S)
+        vin = self.dmm.read()
+        self.n += 1
+        tag = f"{stage}_{adc_clk/1e6:g}MHz_{self.n:04d}" if save else None
+        codes, spc = self.capture_codes(PERIODS, save_tag=tag)
+        hist = np.bincount(codes, minlength=256)
+        vs, i2 = self.sup.read(ADC_CH) if (stage == "check" or self.n % GUARD_EVERY == 0) else (None, None)
+        row = {"stage": stage, "n": self.n, "adc_clk": adc_clk, "v_set": volts, "v_in": vin,
+               "v_supply2": vs, "i_supply2": i2, "periods": int(codes.size), "samples_per_count": spc,
+               "code_mean": float(codes.mean()) if codes.size else None,
+               "code_std": float(codes.std()) if codes.size else None,
+               "hist": ";".join(f"{k}:{hist[k]}" for k in np.nonzero(hist)[0]),
+               "files": tag or "", "time": time.time()}
+        self.log(row)
         return row
 
-    def sanity(self):
-        print("\n--- Check: 0 V and VDD at the ADC input ---")
-        ok = True
-        for volts, want in ((0.0, 0), (VDD, 255)):
-            r = self.measure(volts, self.args.clocks[0], save=True, sweep="check")
-            cm = r["code_mean"]
-            print(f"  set {volts:.3f} V | supply output 2 reads {fmt(r['v_supply2'], 1, 'V', 4)}, "
-                  f"{fmt(r['i_supply2'], 1e3, 'mA', 2)} | DMM {fmt(r['v_in'], 1, 'V', 4)} | code {fmt(cm, 1, '', 2)} "
-                  f"(expected {want}) | {r['periods']} periods, {r['samples_per_count']:.1f} samples per count")
-            if r["v_in"] is not None and abs(r["v_in"] - volts) > 0.02:
-                print("  WARNING: the DMM does not read what was set. If supply output 2 reads the set voltage,\n"
-                      "  the wire or the DMM is not on ADC_IN_CHIP. If it reads low with current near the limit,\n"
-                      "  something on the board is holding the node (buffer output or a short): stop and check.")
-                ok = False
-            if cm is None or abs(cm - want) > 8:
-                ok = False
-            if r["samples_per_count"] < 4:
-                print("  WARNING: under 4 samples per count; per-period codes may be off by one.")
-        if not ok:
-            print("  The codes are not 0 and 255. If they are reversed (about 255 at 0 V, 0 at VDD) the\n"
-                  "  ADC output is inverted; the analysis handles that. Anything else: check OFF_EN LOW,\n"
-                  "  the GUI settings and the ADC_IN_CHIP wiring before continuing.")
-            if not self.dry and input("Continue with the sweep anyway? (y/n) ").strip().lower() != "y":
+    # ---------------- stages ----------------
+    def check(self):
+        print("\n--- Check: 0 V and VDD ---")
+        rows = []
+        for volts in (0.0, VDD):
+            r = self.measure(volts, self.args.clocks[0], "check", save=True)
+            rows.append(r)
+            print(f"  set {volts:.3f} V | supply output 2 {fmt(r['v_supply2'], 1, 'V', 4)}, "
+                  f"{fmt(r['i_supply2'], 1e3, 'mA', 2)} | DMM {fmt(r['v_in'], 1, 'V', 4)} | code "
+                  f"{fmt(r['code_mean'], 1, '', 2)} | {r['periods']} periods, {r['samples_per_count']:.0f} samples/count")
+        self.guard()   # stops if the ADC input source carries current
+        if rows[0]["v_in"] is not None and rows[1]["v_in"] is not None and abs(rows[1]["v_in"] - rows[0]["v_in"]) < 0.5:
+            raise ins.BenchError("the DMM barely moved between 0 V and VDD: supply output 2 is not reaching "
+                                 "ADC_IN_CHIP (or the DMM is elsewhere)")
+        if rows[0]["code_mean"] == rows[1]["code_mean"] and rows[0]["code_std"] == 0:
+            print("  WARNING: the code did not move at all between 0 V and VDD. Is PID_FRZ LOW and OFF_EN LOW?")
+            if not self.dry and input("Continue anyway? (y/n) ").strip().lower() != "y":
                 raise Stop()
 
-    def sweep(self, adc_clk):
-        name = f"sweep_{adc_clk/1e6:g}MHz"
-        print(f"\n--- Sweep at ADC_CLK = {adc_clk/1e6:g} MHz ---")
-        self.gen.set_freq(1, adc_clk)
-        time.sleep(0.5)
-        lsb = (self.vdd_dmm or VDD) / 256
-        vs = np.arange(0.0, VDD + 1e-9, self.args.step_lsb * lsb)
-        t0 = time.time()
-        for i, volts in enumerate(vs):
+    def coarse(self):
+        clk = self.args.clocks[0]
+        print(f"\n--- Coarse scan 0 V to VDD, {COARSE_STEP*1e3:.0f} mV steps, ADC_CLK {clk/1e6:g} MHz ---")
+        self.gen.set_freq(1, clk)
+        vs = np.arange(0.0, VDD + 1e-9, COARSE_STEP)
+        res = []
+        for i, v in enumerate(vs):
             if i % GUARD_EVERY == 0:
                 self.guard()
-            r = self.measure(float(volts), adc_clk, save=(i % SAVE_EVERY == 0 or i == len(vs) - 1), sweep=name)
-            if i % 16 == 0 or i == len(vs) - 1:
-                el = time.time() - t0
-                eta = el / (i + 1) * (len(vs) - i - 1)
+            r = self.measure(float(v), clk, "coarse", save=(i % SAVE_EVERY == 0))
+            res.append((r["v_in"] if r["v_in"] is not None else v, r["code_mean"]))
+            if i % 25 == 0:
+                print(f"  {i+1:4d}/{len(vs)}  input {fmt(r['v_in'], 1, 'V', 4)}  code {fmt(r['code_mean'], 1, '', 1)}")
+        v = np.array([a for a, _ in res])
+        c = np.array([b if b is not None else np.nan for _, b in res])
+        moving = np.nonzero((c > 0.5) & (c < 254.5))[0]
+        if moving.size < 3:
+            raise ins.BenchError("the code never ran between 0 and 255 in the coarse scan; nothing to sweep finely")
+        lo = max(0.0, v[moving[0]] - WINDOW_PAD)
+        hi = min(VDD, v[moving[-1]] + WINDOW_PAD)
+        self.window = (float(lo), float(hi))
+        print(f"  codes move between {v[moving[0]]:.3f} V and {v[moving[-1]]:.3f} V: fine window "
+              f"{lo:.3f} to {hi:.3f} V (about {(v[moving[-1]] - v[moving[0]]) / 254 * 1e3:.2f} mV per code)")
+        self.write_meta()
+
+    def fine(self, clk):
+        a, b = self.window
+        print(f"\n--- Fine sweep {a:.3f} to {b:.3f} V, ADC_CLK {clk/1e6:g} MHz ---")
+        self.gen.set_freq(1, clk)
+        time.sleep(0.3)
+        vs = np.arange(a, b + 1e-9, self.args.fine_step)
+        t0, seen = time.time(), []
+        for i, v in enumerate(vs):
+            if i % GUARD_EVERY == 0:
+                self.guard()
+            r = self.measure(float(v), clk, "fine", save=(i % SAVE_EVERY == 0))
+            seen.append(r["v_in"])
+            if i == 40:
+                d = np.diff([x for x in seen if x is not None])
+                moved = d[np.abs(d) > 2e-5]
+                if moved.size:
+                    print(f"  the input actually moves in steps of about {np.median(np.abs(moved))*1e3:.2f} mV "
+                          f"({np.mean(np.abs(d) <= 2e-5)*100:.0f} % of requested steps land on the same value)")
+            if i % 25 == 0 or i == len(vs) - 1:
+                eta = (time.time() - t0) / (i + 1) * (len(vs) - i - 1)
                 print(f"  {i+1:4d}/{len(vs)}  input {fmt(r['v_in'], 1, 'V', 4)}  code {fmt(r['code_mean'], 1, '', 2)}"
-                      f"  (+/- {fmt(r['code_std'], 1, '', 2)})   {eta/60:.0f} min left")
+                      f" (+/- {fmt(r['code_std'], 1, '', 2)})   {eta/60:.0f} min left")
+
+    def density_setup(self):
+        a, b = self.window
         self.set_input(0.0)
+        self.sup.off(ADC_CH)
+        self.adc_on = False
+        ask("Code-density test. Supply output 2 is now OFF.\n"
+            "  1. Disconnect supply output 2 from the ADC input path.\n"
+            "  2. Connect the scope's Gen Out (WaveGen) to the BUFFER INPUT (high impedance), ground to ground.\n"
+            f"     The script sets a {DENSITY_FREQ:g} Hz triangle from {a:.3f} to {b:.3f} V.", self.dry)
+        lo, hi = self.sc.wgen_triangle(a, b, DENSITY_FREQ)
+        self.sc.wgen_on()
+        self.wg_on = True
+        time.sleep(1.0)
+        print(f"  WaveGen on: {fmt(lo, 1, 'V', 3)} to {fmt(hi, 1, 'V', 3)}; DMM average "
+              f"{fmt(self.dmm.read(), 1, 'V', 3)} (should sit near the middle)")
+
+    def density(self, clk):
+        a, b = self.window
+        print(f"\n--- Code density, triangle {a:.3f} to {b:.3f} V, ADC_CLK {clk/1e6:g} MHz ---")
+        self.gen.set_freq(1, clk)
+        target = self.args.density_hits * 256 * 1.15
+        hist = np.zeros(256, int)
+        t0, k, spc = time.time(), 0, 0.0
+        while hist.sum() < target:
+            codes, spc = self.capture_codes(PERIODS, max_captures=1,
+                                            save_tag=f"density_{clk/1e6:g}MHz" if k == 0 else None)
+            hist += np.bincount(codes, minlength=256)
+            k += 1
+            if k % 50 == 0:
+                done = hist.sum() / target
+                eta = (time.time() - t0) * (1 - done) / max(done, 1e-6)
+                print(f"  {hist.sum():6d} periods; codes 1-254 have at least {hist[1:255].min()} hits; "
+                      f"{eta/60:.0f} min left")
+            if k % GUARD_EVERY == 0:
+                self.guard()
+        self.log({"stage": "density", "n": self.n, "adc_clk": clk, "v_set": None, "v_in": None,
+                  "v_supply2": None, "i_supply2": None, "periods": int(hist.sum()), "samples_per_count": spc,
+                  "code_mean": None, "code_std": None,
+                  "hist": ";".join(f"{i}:{hist[i]}" for i in np.nonzero(hist)[0]),
+                  "files": "", "time": time.time()})
+        print(f"  done: {hist.sum()} periods in {(time.time()-t0)/60:.1f} min")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="no instruments: simulated chip and bench")
     ap.add_argument("--clocks", type=float, nargs="+", default=ADC_CLKS, help="ADC_CLK values in Hz (default 1e6 2e7)")
-    ap.add_argument("--step-lsb", type=float, default=None, help="input step in LSB (default 0.25)")
-    ap.add_argument("--skip-check", action="store_true", help="skip the 0 V / VDD check")
+    ap.add_argument("--kp", type=int, default=128, help="Kp programmed in the GUI (64 or more; default 128)")
+    ap.add_argument("--window", type=float, nargs=2, metavar=("V_LOW", "V_HIGH"),
+                    help="skip the coarse scan and use this input range")
+    ap.add_argument("--fine-step", type=float, default=FINE_STEP, help="fine step in V (default 0.0005)")
+    ap.add_argument("--density", action="store_true", help="add the code-density test (WaveGen into the buffer input)")
+    ap.add_argument("--density-hits", type=int, default=DENSITY_HITS, help="hits per code for --density (default 100)")
+    ap.add_argument("--no-fine", action="store_true", help="skip the fine DC sweep")
+    ap.add_argument("--allow-current", action="store_true", help="do not stop when the ADC input source carries current")
     ap.add_argument("--no-analyze", action="store_true")
     args = ap.parse_args()
+    if args.kp < 64:
+        sys.exit("Kp must be 64 or more so that every code has its own duty count")
+    if args.dry_run:
+        args.fine_step = max(args.fine_step, 0.002)
 
     run = Run(args)
     power_off = True
     try:
         run.power_up()
         run.scope_view()
-        ask("Check the scope: four traces stacked (HI_PWM, LO_PWM, ADC_IN_CHIP, ADC_CLK), about "
-            f"{PERIODS} switching periods across the screen. Move traces up/down if you like; keep them on screen.",
-            run.dry)
+        ask("Check the scope: PWM traces on CH1 and CH2 (either way round), ADC_IN_CHIP on CH3, ADC_CLK on CH4,\n"
+            f"about {PERIODS} switching periods across the screen. Keep every trace on screen.", run.dry)
         run.gui_setup()
-        if not args.skip_check:
-            run.sanity()
-        for clk in args.clocks:
-            run.sweep(clk)
-        print("\nAll sweeps done.")
+        run.check()
+        if not run.window:
+            run.coarse()
+        if not args.no_fine:
+            for clk in args.clocks:
+                run.fine(clk)
+        if args.density:
+            run.density_setup()
+            for clk in args.clocks:
+                run.density(clk)
+        print("\nAll stages done.")
         if not run.dry:
             power_off = input("Turn VDD off now? (Y/n) ").strip().lower() != "n"
     except Stop:
@@ -358,7 +464,7 @@ def main():
     except KeyboardInterrupt:
         print("\nInterrupted.")
     except ins.BenchError as e:
-        print(f"\nSTOPPED for safety: {e}")
+        print(f"\nSTOPPED: {e}")
     finally:
         run.shutdown(power_off)
         print(f"Data in {run.out}")
@@ -367,7 +473,7 @@ def main():
         try:
             import analyze_test2
             analyze_test2.analyze(run.out)
-        except Exception as e:  # noqa: BLE001 - the data is already saved
+        except Exception as e:  # noqa: BLE001
             print(f"Analysis failed ({e}). The data is safe; run: python scripts\\analyze_test2.py \"{run.out}\"")
 
 

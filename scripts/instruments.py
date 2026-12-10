@@ -37,6 +37,16 @@ class _SimRes:
 
     def write(self, cmd):
         self._last = cmd
+        if re.match(r"\s*:DIG", cmd, re.I):
+            _SIM_DPWM["seed"] = random.random()
+        m3 = re.match(r"\s*:WGEN\d?:VOLT\w*:(HIGH|LOW)\s+([-+0-9.eE]+)", cmd, re.I)
+        if m3:
+            _SIM_DPWM.setdefault("wg_lohi", {})[m3.group(1).upper()] = float(m3.group(2))
+        if re.match(r"\s*:WGEN\d?:OUTP\w*\s+(ON|1)\s*$", cmd, re.I):
+            d = _SIM_DPWM.get("wg_lohi", {})
+            _SIM_DPWM["wgen"] = (d.get("LOW", 0.0), d.get("HIGH", 0.0))
+        elif re.match(r"\s*:WGEN\d?:OUTP\w*\s+(OFF|0)\s*$", cmd, re.I):
+            _SIM_DPWM["wgen"] = None
         m2 = re.match(r"\s*:WAV\w*:SOUR\w*\s+CHAN\w*(\d)", cmd, re.I)
         if m2:
             _SIM_DPWM["src"] = int(m2.group(1))
@@ -67,22 +77,35 @@ class _SimRes:
 _SIM_V = {}  # simulated supply set voltages by channel
 # Dry-run model of the chip for Test 2: ADC code from the voltage on supply output 2,
 # Kp 64 / setpoint 255, so c = 255 - code; HI on c - 1 counts, LO off c + 2 counts.
-_SIM_DPWM = {"on": False, "src": 1, "periods": 50, "spc": 8}
+_SIM_DPWM = {"on": False, "src": 1, "periods": 50, "spc": 8, "kp": 128, "win": (0.45, 0.80),
+             "wgen": None, "swap": False}
 
 
 def _sim_dpwm_wave(ch):
+    """Dry-run chip: ADC codes 0..255 across the input window 'win', Kp / setpoint 255 law,
+    HI_PWM on c - 1 counts (2.8 V, bootstrapped), LO_PWM off c + 2 counts. 'swap' puts HI on CH2."""
     import math
-    n, spc = _SIM_DPWM["periods"], _SIM_DPWM["spc"]
-    v = _SIM_V.get("2", 0.0)
+    n, spc, kp = _SIM_DPWM["periods"], _SIM_DPWM["spc"], _SIM_DPWM["kp"]
+    a, b = _SIM_DPWM["win"]
+    if _SIM_DPWM["swap"]:
+        ch = 3 - ch
     hi2, hi1, lo = struct.pack("<H", int(2.8 / 5e-5)), struct.pack("<H", int(1.4 / 5e-5)), struct.pack("<H", 0)
+    rng = random.Random(_SIM_DPWM.get("seed", 0))   # same seed for both channels of one acquisition
+    wg = _SIM_DPWM["wgen"]
+    if wg:   # the density triangle seen from a random moment
+        ph = rng.random()
+        tri = lambda q: 2 * q if q < 0.5 else 2 - 2 * q
+        rate = _SIM_DPWM.get("wg_freq", 1597.0) * 25.6e-6
     out = []
-    for _ in range(n):
-        code = min(max(math.floor(v * 256 / 1.4 + random.gauss(0, 0.25) + 0.3 * math.sin(v * 40)), 0), 255)
-        c = 255 - code
-        if ch == 1:   # low for 1 count, high for c - 1, low for the rest
+    for p in range(n):
+        v = wg[0] + (wg[1] - wg[0]) * tri((ph + p * rate) % 1.0) if wg else _SIM_V.get("2", 0.0)
+        x = (v - a) / (b - a) * 256
+        code = min(max(math.floor(x + rng.gauss(0, 0.25) + 0.3 * math.sin(x / 8)), 0), 255)
+        c = min(math.floor(kp * (255 - code) / 64), 511)
+        if ch == 1:   # HI_PWM: low 1 count, high c - 1
             on = max(c - 1, 0)
             out.append(lo * (spc * min(c, 1)) + hi2 * (spc * on) + lo * (spc * (512 - min(c, 1) - on)))
-        else:         # LO off for c + 2 counts, on for the rest
+        else:         # LO_PWM off c + 2 counts
             off = min(c + 2, 512)
             out.append(lo * (spc * off) + hi1 * (spc * (512 - off)))
     return b"".join(out)
@@ -390,6 +413,34 @@ class Scope(_Driver):
             data, meta = (fetched or {}).get(ch) or self.fetch(ch)
             Path(f"{prefix}_CH{ch}.bin").write_bytes(data)
             Path(f"{prefix}_CH{ch}.json").write_text(json.dumps(meta, indent=1))
+
+    # -- built-in WaveGen (single-WaveGen models answer to :WGEN, dual to :WGEN1) --
+    def _wgen(self):
+        if not hasattr(self, "_wg"):
+            self._wg = ":WGEN1" if self.q(":WGEN1:OUTPut?", timeout_ms=3000) is not None else ":WGEN"
+        return self._wg
+
+    def wgen_triangle(self, low, high, freq):
+        """Triangle (ramp, 50 % symmetry) from low to high volts into a high-impedance load."""
+        g = self._wgen()
+        self.w(f"{g}:OUTPut OFF")
+        self.w(f"{g}:OUTPut:LOAD ONEMeg")
+        self.w(f"{g}:FUNCtion RAMP")
+        self.w(f"{g}:FUNCtion:RAMP:SYMMetry 50")
+        self.w(f"{g}:FREQuency {freq}")
+        self.w(f"{g}:VOLTage:LOW {low}")
+        self.w(f"{g}:VOLTage:HIGH {high}")
+        self.check("WaveGen triangle setup")
+        lo, hi = bl.num(self.q(f"{g}:VOLTage:LOW?")), bl.num(self.q(f"{g}:VOLTage:HIGH?"))
+        if hi is not None and hi > high + 0.01:
+            raise BenchError(f"WaveGen high level reads {hi} V, above the {high} V asked for")
+        return lo, hi
+
+    def wgen_on(self):
+        self.w(f"{self._wgen()}:OUTPut ON")
+
+    def wgen_off(self):
+        self.w(f"{self._wgen()}:OUTPut OFF")
 
     def digitize(self, channels, timeout=30.0):
         """Single acquisition of the given channels (blocks until done)."""
