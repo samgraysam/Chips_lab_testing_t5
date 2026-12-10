@@ -252,6 +252,11 @@ class Scope(_Driver):
         self.w(f'{p}:LABel "{label[:10]}"')
         self.w(":DISPlay:LABel 1")
 
+    def high_res(self):
+        """High-resolution acquisition (averages adjacent samples: less noise, more bits)."""
+        self.w(":ACQuire:TYPE HRESolution")
+        self.check("setting high-resolution mode")
+
     def timebase(self, s_div, position=0.0):
         self.w(f":TIMebase:SCALe {s_div}")
         self.w(f":TIMebase:POSition {position}")

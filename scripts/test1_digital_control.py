@@ -84,6 +84,11 @@ PWM_CLKS = [1e6, 5e6, 20e6]
 KIS = [1, 2, 4]
 RAMP_SP = 128
 RAMP_TDIV = 10e-3      # s/div for the ramp capture (100 ms window); can change at the prompt
+CYCLES_ON_SCREEN = 20  # PWM periods across the 10 divisions in the duty view
+# Vertical layout: 1 V/div, each 0-1.4 V trace in its own band (top to bottom CH1..CH4).
+# offset = voltage at screen centre, so a trace's 0 V sits at -offset/scale divisions.
+V_DIV = 1.0
+BAND_OFFSET = {1: -2.3, 2: -0.3, 3: 1.7, 4: 3.7}   # V: 0 V at +2.3, +0.3, -1.7, -3.7 div
 
 
 def fmt(x, scale=1, unit="", nd=3):
@@ -217,13 +222,15 @@ class Run:
             d.close()
 
     # ---------------- scope presets ----------------
-    def scope_pwm_view(self, t_div=10e-6):
+    def duty_tdiv(self, pwm_clk=PWM_CLK, cycles=CYCLES_ON_SCREEN):
+        return cycles * (512 / pwm_clk) / 10
+
+    def scope_pwm_view(self):
         sc = self.sc
-        sc.channel(1, "HI_PWM")
-        sc.channel(2, "LO_PWM")
-        sc.channel(3, self.args.start_signal)
-        sc.channel(4, "VSW")
-        sc.timebase(t_div)
+        sc.high_res()
+        for ch, label in ((1, "HI_PWM"), (2, "LO_PWM"), (3, self.args.start_signal), (4, "VSW")):
+            sc.channel(ch, label, v_div=V_DIV, offset=BAND_OFFSET[ch])
+        sc.timebase(self.duty_tdiv())
         sc.trigger(1, 0.7, "POSitive", "AUTO")
         sc.setup_meas(1)
         sc.run()
@@ -265,6 +272,11 @@ class Run:
             w.writeheader()
             w.writerows(rows)
         self.scope_pwm_view()
+        ask(f"Check the scope: high-res mode, about {CYCLES_ON_SCREEN} switching periods across the screen "
+            f"({self.duty_tdiv()*1e6:.0f} us/div), and the four traces stacked top to bottom "
+            "(HI_PWM, LO_PWM, PID_FRZ, VSW).\n"
+            "You can move traces up/down or change V/div any time, as long as every trace stays fully on\n"
+            "screen. Leave the time/div, trigger and acquisition mode to the script.", None, self.dry)
         ask("Set up the GUI (v3.5, Board over USB):\n"
             "  1. Logic level OE: ON.  ADC_CLK: Off / External.  PROG_CLK: 1 MHz.  PROG_LOAD period: 10 us.\n"
             "  2. PID_FRZ HIGH (frozen).  OFF_EN HIGH.  (OFF_DATA in the GUI does nothing with JP7 out.)\n"
@@ -341,11 +353,11 @@ class Run:
         for n, f in enumerate(PWM_CLKS, 1):
             print(f"PWM_CLK = {f/1e6:g} MHz (fsw should be {f/512/1e3:.3f} kHz)")
             self.gen.set_freq(2, f)
-            self.sc.timebase(2.5 / (f / 512) / 10)  # about 2.5 periods on screen
+            self.sc.timebase(self.duty_tdiv(f, 10))  # 10 periods on screen
             time.sleep(1.0)
             self.measure_point(n, s, "freq", {"pwm_clk": f})
         self.gen.set_freq(2, PWM_CLK)
-        self.sc.timebase(10e-6)
+        self.sc.timebase(self.duty_tdiv())
 
     def phase_integral(self):
         print("\n--- Integral ramps ---")
@@ -391,7 +403,7 @@ class Run:
                     tdiv = float(r)
                 except ValueError:
                     break
-        self.sc.timebase(10e-6)
+        self.sc.timebase(self.duty_tdiv())
         self.sc.trigger(1, 0.7, "POSitive", "AUTO")
         self.sc.run()
 
