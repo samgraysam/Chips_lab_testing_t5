@@ -236,7 +236,7 @@ class Run:
             sc.channel(ch, label, v_div=V_DIV, offset=BAND_OFFSET[ch])
         sc.timebase(self.duty_tdiv())
         sc.trigger(1, 0.7, "POSitive", "AUTO")
-        sc.setup_meas(1)
+        sc.setup_meas(1, 2)   # HI_PWM duty and frequency, LO_PWM duty
         sc.run()
 
     # ---------------- phases ----------------
@@ -300,12 +300,13 @@ class Run:
         self.sc.screenshot(self.out / f"{tag}.png")
         self.sc.run()
         duty, dstd, dn = st.get("duty", (None, None, None))
+        dlo, dlostd, _ = st.get("duty2", (None, None, None))
         fr = st.get("freq", (None, None, None))[0]
-        vavg = st.get("vavg", (None, None, None))[0]
         row = {"phase": phase, "step": step, "kp": s.get("kp"), "ki": s.get("ki"),
                "sp": s.get("sp"), "off_data": s.get("od"), "v_offdata": vod, "adc_clk": ADC_CLK,
                "pwm_clk": (extra or {}).get("pwm_clk", PWM_CLK),
-               "duty_pct": duty, "duty_std": dstd, "n": dn, "freq_hz": fr, "vavg_v": vavg,
+               "duty_pct": duty, "duty_std": dstd, "n": dn, "duty_lo_pct": dlo, "duty_lo_std": dlostd,
+               "freq_hz": fr,
                "vdd_supply": v, "i_supply": i, "vdd_dmm": vd, "files": tag, "time": time.time()}
         new = not self.points.exists()
         with open(self.points, "a", newline="") as f:
@@ -313,9 +314,13 @@ class Run:
             if new:
                 w.writeheader()
             w.writerow(row)
-        dtxt = f"{duty:.3f} % (count {duty*5.12:.1f})" if duty is not None else "no edges (0 or 100 %?)"
+        dtxt = f"{duty:.3f} % (count {duty*5.12:.1f})" if duty is not None else "no edges"
+        ltxt = f"{dlo:.3f} %" if dlo is not None else "no edges"
         ftxt = f"{fr/1e3:.3f} kHz" if fr else "?"
-        print(f"  duty {dtxt}, fsw {ftxt}, VDD {fmt(vd, 1, 'V', 4)}, I {fmt(i, 1e3, 'mA', 2)}")
+        print(f"  HI_PWM duty {dtxt} | LO_PWM duty {ltxt} | fsw {ftxt} | VDD {fmt(vd, 1, 'V', 4)}")
+        if duty is not None and dlo is not None:
+            dead = (1 - duty / 100 - dlo / 100) * 512 / row["pwm_clk"]
+            print(f"  both off (dead time, sum of the two edges per period): {dead*1e9:.1f} ns")
         if fr and abs(fr - row["pwm_clk"] / 512) / (row["pwm_clk"] / 512) > 0.02:
             print("  NOTE: switching frequency is not PWM_CLK/512. Check the PWM_CLK cable.")
 

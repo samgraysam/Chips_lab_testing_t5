@@ -82,9 +82,10 @@ def _sim_reply(cmd):
         return f"{1.3995 + random.uniform(-1e-4, 1e-4):.6f}"
     if c.startswith(":MEAS") and "RES" in c:
         d = random.uniform(20, 80)
-        return (f"Duty cycle(1),{d:.3f},{d-0.1:.3f},{d+0.1:.3f},{d:.3f},0.05,250,"
+        lo = 100 - d - 0.4
+        return (f"Duty cycle(2),{lo:.3f},{lo-0.1:.3f},{lo+0.1:.3f},{lo:.3f},0.05,250,"
                 f"Frequency(1),3.906E+04,3.906E+04,3.906E+04,3.906E+04,1.0,250,"
-                f"Average - Full Screen(1),{d/100*1.4:.4f},0,0,{d/100*1.4:.4f},0.001,250")
+                f"Duty cycle(1),{d:.3f},{d-0.1:.3f},{d+0.1:.3f},{d:.3f},0.05,250")
     if c.startswith(":RST"):
         return "STOP"
     if c.startswith(":WAV") and "PRE" in c:
@@ -272,17 +273,18 @@ class Scope(_Driver):
         self.w(":RUN")
 
     # -- measurements with statistics --------------------------------------
-    def setup_meas(self, ch=1):
+    def setup_meas(self, ch=1, ch2=None):
         self.w(":MEASure:CLEar")
         self.w(":MEASure:STATistics ON")
         self.w(f":MEASure:DUTYcycle CHANnel{ch}")
         self.w(f":MEASure:FREQuency CHANnel{ch}")
-        self.w(f":MEASure:VAVerage DISPlay,CHANnel{ch}")
+        if ch2:
+            self.w(f":MEASure:DUTYcycle CHANnel{ch2}")
         self.check("measurement setup")
 
     def stats(self, n_min=100, timeout=30.0):
         """Reset statistics, wait for n_min measurements, return
-        {name: (mean, std, count)} for duty (%), freq (Hz), vavg (V)."""
+        {name: (mean, std, count)}: duty (%, first channel), dutyN (%, channel N), freq (Hz)."""
         self.w(":MEASure:STATistics:RESet")
         t0 = time.time()
         out = {}
@@ -315,8 +317,12 @@ class Scope(_Driver):
                 vals.append(bl.num(toks[j]))  # 9.9E+37 (no valid result) -> None
                 j += 1
             low = label.lower()
+            m = re.search(r"\((\d)\)", label)
+            chn = m.group(1) if m else "1"
             key = ("duty" if "duty" in low else "freq" if "freq" in low
                    else "vavg" if ("aver" in low or "avg" in low) else low)
+            if key in ("duty", "freq", "vavg") and chn != "1":
+                key += chn
             if len(vals) >= 6:  # current, min, max, mean, std dev, count
                 out[key] = (vals[3], vals[4], int(vals[5]) if vals[5] is not None else None)
             elif vals:

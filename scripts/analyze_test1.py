@@ -86,6 +86,17 @@ def duty_per_period(t, v, period, thr):
     return tc, frac, cnt
 
 
+def raw_duty(w, period, vdd):
+    """Average duty (%) over the whole periods in a raw record, or None."""
+    if w is None:
+        return None
+    t, v = w
+    if t[-1] - t[0] < 2 * period:
+        return None
+    _, frac, cnt = duty_per_period(t, v, period, threshold(v, vdd / 2))
+    return 100 * float(np.mean(frac[cnt > 0]))
+
+
 def edges(t, v, thr):
     """Rising and falling crossing times, linearly interpolated."""
     s = v > thr
@@ -182,17 +193,36 @@ class Analysis:
             if kp is None or sp is None:
                 continue
             od = 1 if str(r.get("off_data")) in ("1", "1.0", "True") else 0
+            period = STEPS / (fnum(r.get("pwm_clk")) or self.pwm_clk)
+            base = Path(r["_dir"]) / r["files"]
+            w1, w2 = load_wave(f"{base}_CH1"), load_wave(f"{base}_CH2")
+            raw1 = raw_duty(w1, period, self.vdd)
+            raw2 = raw_duty(w2, period, self.vdd)
+            # scope statistics first (100+ acquisitions); the raw record when the scope found no edges
             duty, src = fnum(r.get("duty_pct")), "scope"
-            if duty is None:  # no edges: 0 % or 100 %; read it from the raw record
-                w = load_wave(Path(r["_dir"]) / f"{r['files']}_CH1")
-                if w is not None:
-                    duty, src = 100 * float(np.mean(w[1] > threshold(w[1], self.vdd / 2))), "raw"
+            if duty is None:
+                duty, src = raw1, "raw"
+            dlo, src_lo = fnum(r.get("duty_lo_pct")), "scope"
+            if dlo is None:
+                dlo, src_lo = raw2, "raw"
             if duty is None:
                 continue
-            pts.append({"step": r["step"], "kp": kp, "sp": sp, "off_data": od,
-                        "duty_pct": duty, "count": duty / 100 * STEPS,
-                        "duty_std": fnum(r.get("duty_std")), "src": src,
-                        "freq_hz": fnum(r.get("freq_hz"))})
+            d = {"step": r["step"], "kp": kp, "sp": sp, "off_data": od,
+                 "duty_pct": duty, "count": duty / 100 * STEPS, "duty_std": fnum(r.get("duty_std")), "src": src,
+                 "duty_lo_pct": dlo, "src_lo": src_lo, "duty_raw_hi": raw1, "duty_raw_lo": raw2,
+                 "freq_hz": fnum(r.get("freq_hz")), "period_s": period}
+            # dead time: total from the two duties, and each edge from the raw record
+            if dlo is not None and 0.5 < duty < 99.5 and 0.5 < dlo < 99.5:
+                d["dead_total_ns"] = (1 - duty / 100 - dlo / 100) * period * 1e9
+            if w1 is not None and w2 is not None:
+                e1 = edges(*w1, threshold(w1[1], self.vdd / 2))
+                e2 = edges(*w2, threshold(w2[1], self.vdd / 2))
+                g1, g2 = nearest_gap(e1["fall"], e2["rise"]), nearest_gap(e2["fall"], e1["rise"])
+                if g1.size and g2.size:
+                    d["dead_hi_off_lo_on_ns"] = float(np.median(g1) * 1e9)
+                    d["dead_lo_off_hi_on_ns"] = float(np.median(g2) * 1e9)
+                    d["t_res_ns"] = float((w1[0][1] - w1[0][0]) * 1e9)
+            pts.append(d)
         if not pts:
             self.lines.append("Proportional sweep: no points found.\n")
             return None
@@ -219,17 +249,28 @@ class Analysis:
         best = None
         for n_ in range(0, 9):
             for off in (0, -1, -2):
-                pred = [max(np.floor(p["kp"] * p["error"] / 2 ** n_) + off, 0) for p in pts]
-                ok = sum(abs(p["count"] - q) < 0.5 for p, q in zip(pts, pred))
-                if best is None or ok > best["matches"]:
-                    best = {"shift": n_, "offset": off, "matches": ok, "n": len(pts)}
-        self.model = best if best and best["matches"] >= 0.7 * len(pts) else None
+                raw = [np.floor(p["kp"] * p["error"] / 2 ** n_) + off for p in pts]
+                use = [(p, max(q, 0)) for p, q in zip(pts, raw) if q <= STEPS - 1]   # inside the 9-bit range
+                ok = sum(abs(p["count"] - q) < 0.5 for p, q in use)
+                if use and (best is None or ok / len(use) > best["matches"] / best["n"] + 1e-9):
+                    best = {"shift": n_, "offset": off, "matches": ok, "n": len(use)}
+        self.model = best if best and best["matches"] >= 0.7 * best["n"] else None
         if self.model:
             m_ = self.model
             for p in pts:
-                p["model_count"] = float(max(np.floor(p["kp"] * p["error"] / 2 ** m_["shift"]) + m_["offset"], 0))
+                law = float(np.floor(p["kp"] * p["error"] / 2 ** m_["shift"]) + m_["offset"])
+                p["law_count_unclipped"] = law
+                p["model_count"] = min(max(law, 0.0), STEPS - 1.0)
+                p["calc_duty_pct"] = 100 * p["model_count"] / STEPS
+            inside = [p for p in pts if p["law_count_unclipped"] <= STEPS - 1]
             m_["misses"] = [{"step": p["step"], "kp": p["kp"], "error": p["error"], "model": p["model_count"],
-                             "measured": round(p["count"], 2)} for p in pts if abs(p["count"] - p["model_count"]) >= 0.5]
+                             "measured": round(p["count"], 2)} for p in inside if abs(p["count"] - p["model_count"]) >= 0.5]
+            over = [p for p in pts if p["law_count_unclipped"] > STEPS - 1]
+            m_["beyond_511"] = [{"step": p["step"], "kp": p["kp"], "error": p["error"],
+                                 "law": p["law_count_unclipped"], "measured": round(p["count"], 2),
+                                 "verdict": ("clamped at 511" if abs(p["count"] - (STEPS - 1)) < 1.5 else
+                                             "wrapped (law mod 512)" if abs(p["count"] - p["law_count_unclipped"] % STEPS) < 1.5
+                                             else "neither clamp nor wrap")} for p in over]
             self.summary["integer_law"] = m_
         with open(self.out / "prop_points.csv", "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for p in pts for k in p)))
@@ -263,6 +304,35 @@ class Analysis:
             for mm in m_["misses"]:
                 self.lines.append(f"    miss: step {mm['step']}, Kp {mm['kp']:g}, error {mm['error']:+.0f}: "
                                   f"law {mm['model']:.0f}, measured {mm['measured']:.2f}")
+            for mm in m_["beyond_511"]:
+                self.lines.append(f"    past full scale: Kp {mm['kp']:g}, error {mm['error']:+.0f}: law {mm['law']:.0f}, "
+                                  f"measured {mm['measured']:.1f} counts -> {mm['verdict']}")
+            self.lines.append(f"  Calculated duty: D = (floor(Kp x (setpoint - code) / {2**m_['shift']})"
+                              f"{off}) / 512, limited to 0 ... 511/512")
+        # LO_PWM and dead time
+        both = [p for p in pts if p.get("duty_lo_pct") is not None and 0.5 < p["duty_pct"] < 99.5]
+        if both:
+            diff = [100 - p["duty_lo_pct"] - p["duty_pct"] for p in both]
+            self.lines.append(f"  LO_PWM check: (100 % - LO duty) - HI duty = {np.median(diff):+.3f} % median "
+                              f"(range {min(diff):+.3f} to {max(diff):+.3f} %) over {len(both)} points")
+        dt = [p["dead_total_ns"] for p in pts if "dead_total_ns" in p]
+        if dt:
+            self.lines.append(f"  Dead time from the duties (both off, per period): median {np.median(dt):.1f} ns "
+                              f"(range {min(dt):.1f} to {max(dt):.1f} ns)")
+        de = [p for p in pts if "dead_hi_off_lo_on_ns" in p]
+        if de:
+            a1 = [p["dead_hi_off_lo_on_ns"] for p in de]
+            a2 = [p["dead_lo_off_hi_on_ns"] for p in de]
+            self.lines.append(f"  Dead time from raw edges: HI off -> LO on median {np.median(a1):.1f} ns, "
+                              f"LO off -> HI on median {np.median(a2):.1f} ns "
+                              f"(sample spacing {np.median([p['t_res_ns'] for p in de]):.1f} ns, {len(de)} points)")
+            self.summary["dead_time_prop"] = {"from_duty_median_ns": float(np.median(dt)) if dt else None,
+                                              "hi_off_lo_on_median_ns": float(np.median(a1)),
+                                              "lo_off_hi_on_median_ns": float(np.median(a2))}
+        lo_only = [p for p in pts if p["duty_pct"] < 0.05 and p.get("duty_lo_pct") is not None]
+        if lo_only:
+            self.lines.append("  With HI_PWM off, LO_PWM duty was: " + ", ".join(
+                f"Kp {p['kp']:g} err {p['error']:+.0f} -> {p['duty_lo_pct']:.2f} %" for p in lo_only))
         neg = [p for p in pts if p["error"] <= 0]
         if neg:
             self.lines.append("  Zero / negative error: " + ", ".join(
@@ -304,6 +374,29 @@ class Analysis:
                 best = {"code_high": ch, "sign": sg, "text": text, "score": float(score)}
         return best
 
+    def plot_calc(self, ax):
+        """Measured duty vs the duty calculated from the integer law, all Kp, linear axes."""
+        m_ = self.model
+        ax.plot([0, 100], [0, 100], color=INK, linewidth=1, linestyle="--", zorder=1, label="measured = calculated")
+        for i, kp in enumerate(self.kps):
+            sel = [p for p in self.pts if p["kp"] == kp]
+            c, mk = COLORS[i % 8], MARKERS[i % 8]
+            ax.plot([p["calc_duty_pct"] for p in sel], [p["duty_pct"] for p in sel], mk, color=c, mec="white",
+                    mew=0.8, ms=7, zorder=3, linestyle="none", label=f"Kp = {kp:g}")
+            lo = [p for p in sel if p.get("duty_lo_pct") is not None]
+            if lo:
+                ax.plot([p["calc_duty_pct"] for p in lo], [100 - p["duty_lo_pct"] for p in lo], mk, color=c,
+                        mfc="none", mew=1.0, ms=9, zorder=2, linestyle="none")
+        ax.set_xlim(-3, 103)
+        ax.set_ylim(-3, 103)
+        h, l = ax.get_legend_handles_labels()
+        ax.legend(h, l, frameon=False, fontsize=8, loc="upper left")
+        off = f" {m_['offset']:+d}" if m_["offset"] else ""
+        ax.text(0.98, 0.30, f"calculated D = (⌊Kp·(SP − code) / {2**m_['shift']}⌋{off}) / 512\n"
+                "filled: HI_PWM duty\nopen: 100 % − LO_PWM duty",
+                transform=ax.transAxes, ha="right", va="top", fontsize=8, color=INK2)
+        style(ax, "(a) Measured vs calculated duty, Ki = 0", "Calculated duty (%)", "Measured duty (%)")
+
     def plot_law(self, ax):
         """All Kp on one log-log axis: duty count vs Kp x error, with the integer law."""
         m_ = self.model
@@ -336,7 +429,7 @@ class Analysis:
 
     def plot_prop(self, ax):
         if self.model:
-            return self.plot_law(ax)
+            return self.plot_calc(ax)
         e = np.linspace(-255, 255, 1021)
         for i, kp in enumerate(self.kps):
             c, mk = COLORS[i % 8], MARKERS[i % 8]
