@@ -304,9 +304,21 @@ class Run:
             print("  WARNING: ADC_CLK goes above VDD. The input is not 50-ohm terminated, so the generator's\n"
                   "  50-ohm setting doubles the swing. Stop (q) and tell Claude; the clock level must be fixed first.")
 
+    def code_width(self, v):
+        """Input change per code near v, from the coarse scan (V); None if unknown."""
+        cv = getattr(self, "coarse_curve", None)
+        if cv is None:
+            return None
+        x, y = cv
+        j = np.searchsorted(x, v)
+        lo, hi = max(j - 3, 0), min(j + 3, len(x) - 1)
+        dy = abs(y[hi] - y[lo])
+        return (x[hi] - x[lo]) / dy if dy > 0.5 else None
+
     def frozen(self, recent):
-        """The loop has stopped updating: the same single code, with no noise at all, while the
-        input moved by 50 mV or more (codes 0 and 255 excepted: the ends of the range sit still)."""
+        """The loop has stopped updating: the same single code with no noise at all while the input
+        moved by 4 code widths (from the coarse scan; 50 mV if unknown, at least 6 mV).
+        Codes 0 and 255 are excepted: the ends of the range sit still."""
         if not recent or (recent[-1]["code_std"] or 0) != 0 or recent[-1]["code_mean"] in (0.0, 255.0, None):
             return False
         run = []
@@ -315,7 +327,11 @@ class Run:
                 break
             run.append(r)
         vs = [r["v_in"] for r in run if r["v_in"] is not None]
-        return len(vs) >= 4 and max(vs) - min(vs) >= 0.05
+        if len(vs) < 3:
+            return False
+        w = self.code_width(float(np.mean(vs)))
+        need = 0.05 if w is None else min(max(4 * w, 0.006), 0.05)
+        return max(vs) - min(vs) >= need
 
     def recover(self, stage):
         print("\n  The duty has frozen: every period shows the same code with no noise while the input moves.")
@@ -325,7 +341,10 @@ class Run:
             "  - CH3 ADC_IN_CHIP: following the input?\n"
             "Then recover it the usual way: PID_FRZ HIGH, SW0 down/up, program Kp/Ki/setpoint again, PID_FRZ LOW.\n"
             "Enter = recovered (the script repeats the last points) | q = stop and send the run", self.dry)
-        self.log({"stage": f"frozen_{stage}", "n": self.n, "adc_clk": None, "v_set": None, "v_in": None,
+        self.freezes = getattr(self, "freezes", 0) + 1
+        print(f"  (freeze number {self.freezes} this run)")
+        self.log({"stage": f"frozen_{stage}", "n": self.n, "adc_clk": None, "v_set": None,
+                  "v_in": getattr(self, "last_vin", None),
                   "v_supply2": None, "i_supply2": None, "periods": 0, "samples_per_count": None,
                   "code_mean": None, "code_std": None, "hist": "", "files": "", "time": time.time()})
 
@@ -333,6 +352,7 @@ class Run:
         self.set_input(volts)
         time.sleep(SETTLE_S)
         vin = self.dmm.read()
+        self.last_vin = vin
         self.n += 1
         tag = f"{stage}_{adc_clk/1e6:g}MHz_{self.n:04d}" if save else None
         codes, spc = self.capture_codes(PERIODS, save_tag=tag)
@@ -387,6 +407,7 @@ class Run:
                 print(f"  {i+1:4d}/{len(vs)}  input {fmt(r['v_in'], 1, 'V', 4)}  code {fmt(r['code_mean'], 1, '', 1)}")
         v = np.array([a for a, _ in res])
         c = np.array([b if b is not None else np.nan for _, b in res])
+        self.coarse_curve = (v[np.isfinite(c)], c[np.isfinite(c)])
         ok = np.isfinite(c)
         lo_c, hi_c = np.nanmedian(c[ok][:3]), np.nanmedian(c[ok][-3:])
         if hi_c - lo_c < 3:
@@ -456,8 +477,14 @@ class Run:
         while hist.sum() < target:
             codes, spc = self.capture_codes(PERIODS, max_captures=1,
                                             save_tag=f"density_{clk/1e6:g}MHz" if k == 0 else None)
-            hist += np.bincount(codes, minlength=256)
             k += 1
+            # a live ADC sees the triangle sweep the range twice per capture; a frozen one shows one code
+            if codes.size and codes.min() == codes.max() and codes[0] not in (0, 255):
+                print(f"  capture {k}: every period is code {codes[0]}: frozen, {(time.time()-t0)/60:.1f} min "
+                      f"into this stage. Capture discarded.")
+                self.recover(f"density_{clk/1e6:g}MHz")
+                continue
+            hist += np.bincount(codes, minlength=256)
             if k % 50 == 0:
                 done = hist.sum() / target
                 eta = (time.time() - t0) * (1 - done) / max(done, 1e-6)
