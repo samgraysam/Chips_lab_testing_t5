@@ -1,0 +1,338 @@
+r"""
+test1_digital_control.py - Test 1: programmer, PI controller and DPWM.
+Includes Check A (power-up and quiescent current) at the start.
+
+The script runs the bench instruments only. The chip is set by hand in the
+GUI on the laptop: whenever a chip setting has to change, the script stops,
+prints exactly what to set, and waits for Enter.
+
+Board state for this test:
+    inductor OUT (W7-W8 wire removed), e-load disconnected, JP8 open,
+    OFF_EN high, OFF_DATA low (code 0) unless a step says high (code 255).
+Probes:
+    CH1 HI_PWM, CH2 LO_PWM, CH3 the signal that starts the controller
+    (PID_FRZ or ARST, whichever you release in the GUI), CH4 VSW.
+    DMM on the 1.4V test point. Supply output 1 to J1 and J2.
+    Generator CH1 -> carrier J11 (ADC_CLK), CH2 -> carrier J9 (PWM_CLK).
+
+Phases (each can be run alone with --phase):
+    power      VDD on, clocks on one at a time, quiescent current  (Check A)
+    prop       Ki = 0, Kp x setpoint grid: duty, frequency, raw capture per point
+    freq       PWM_CLK 1, 5, 20 MHz at one setting: fsw = PWM_CLK/512, dead time
+    integral   Ki = 1, 2, 4: single long capture of the duty ramp after start
+
+Usage (from the repo folder):
+    python scripts\test1_digital_control.py --dry-run      # no instruments, checks the flow
+    python scripts\test1_digital_control.py                 # full test
+    python scripts\test1_digital_control.py --phase integral --start-step 2
+
+Data: data\test1\<date_time>\  (points.csv, power.csv, raw waveforms, PNGs, run.json)
+At the prompts: Enter = settings done as shown; type e.g. "kp=2 sp=100" if you
+used different values; "s" skips the step; "q" stops safely.
+"""
+
+import argparse
+import csv
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import benchlib as bl  # noqa: E402
+import instruments as ins  # noqa: E402
+
+# ---------------- settings ----------------
+VDD = 1.40
+I_LIMIT = 0.100        # A, supply output 1
+I_ABORT = 0.090        # A, stop if exceeded
+OVP = 1.60             # V
+ADC_CLK = 1e6          # Hz  -> PI update 45.5 kHz
+PWM_CLK = 20e6         # Hz  -> fsw 39.06 kHz
+VDD_CH = 1
+
+KPS = [1, 2, 4, 8]
+SETPOINTS = [32, 64, 128, 192, 255]
+EXTRA = [  # OFF_DATA high (code 255): zero and negative error
+    {"kp": 4, "ki": 0, "sp": 255, "od": 1},
+    {"kp": 4, "ki": 0, "sp": 128, "od": 1},
+]
+FREQ_POINT = {"kp": 4, "ki": 0, "sp": 128, "od": 0}
+PWM_CLKS = [1e6, 5e6, 20e6]
+KIS = [1, 2, 4]
+RAMP_SP = 128
+RAMP_TDIV = 10e-3      # s/div for the ramp capture (100 ms window); can change at the prompt
+
+
+def fmt(x, scale=1, unit="", nd=3):
+    return "?" if x is None else f"{x*scale:.{nd}f} {unit}".strip()
+
+
+class Stop(Exception):
+    pass
+
+
+def ask(prompt, planned, dry):
+    """Show a GUI instruction. Returns the settings actually used, or None to skip."""
+    print("\n" + "=" * 70)
+    print(prompt)
+    if planned:
+        print("   " + ", ".join(f"{k} = {v}" for k, v in planned.items()))
+    print("Enter = done as shown | 'kp=2 sp=100' = what you used instead | s = skip | q = stop")
+    if dry:
+        print("> (dry run: Enter)")
+        return dict(planned or {})
+    r = input("> ").strip().lower()
+    if r == "q":
+        raise Stop()
+    if r == "s":
+        return None
+    used = dict(planned or {})
+    for tok in r.replace(",", " ").split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            try:
+                used[k.strip()] = float(v) if "." in v else int(v)
+            except ValueError:
+                used[k.strip()] = v
+    return used
+
+
+def gui_text(s):
+    od = "HIGH (code 255)" if s.get("od") else "LOW (code 0)"
+    return (f"In the GUI set:  Kp = {s['kp']}, Ki = {s['ki']}, setpoint = {s['sp']}, "
+            f"OFF_EN = 1, OFF_DATA = {od}.  Load it to the chip.")
+
+
+class Run:
+    def __init__(self, args):
+        self.args = args
+        self.dry = args.dry_run
+        self.out = bl.DATA_DIR / "test1" / (bl.run_stamp() + ("_dry" if self.dry else ""))
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.rm, self.b = ins.open_bench(("supply", "generator", "scope", "dmm", "eload"), sim=self.dry)
+        self.sup, self.gen, self.sc, self.dmm = (self.b["supply"], self.b["generator"],
+                                                  self.b["scope"], self.b["dmm"])
+        self.points = self.out / "points.csv"
+        meta = {"test": "test1_digital_control", "dry_run": self.dry,
+                "settings": {"VDD": VDD, "I_LIMIT": I_LIMIT, "ADC_CLK": ADC_CLK, "PWM_CLK": PWM_CLK},
+                "instruments": {k: v.idn for k, v in self.b.items()},
+                "start_signal": args.start_signal}
+        (self.out / "run.json").write_text(json.dumps(meta, indent=2))
+        print(f"Saving to {self.out}")
+
+    # ---------------- safety ----------------
+    def guard(self):
+        v, i = self.sup.read(VDD_CH)
+        if i is not None and i > I_ABORT:
+            raise ins.BenchError(f"supply current {i*1e3:.1f} mA is above {I_ABORT*1e3:.0f} mA")
+        if v is not None and abs(v - VDD) > 0.05:
+            raise ins.BenchError(f"VDD reads {v:.3f} V, expected {VDD} V (current limit hit?)")
+        return v, i
+
+    def shutdown(self, power_off):
+        print("\nShutting down: PWM_CLK off, ADC_CLK off" + (", VDD off" if power_off else ""))
+        for f in (lambda: self.gen.off(2), lambda: self.gen.off(1),
+                  (lambda: self.sup.off(VDD_CH)) if power_off else (lambda: None),
+                  self.sc.run):
+            try:
+                f()
+            except Exception as e:  # noqa: BLE001 - keep shutting down
+                print("  warning:", e)
+        for d in self.b.values():
+            d.local()
+            d.close()
+
+    # ---------------- scope presets ----------------
+    def scope_pwm_view(self, t_div=10e-6):
+        sc = self.sc
+        sc.channel(1, "HI_PWM")
+        sc.channel(2, "LO_PWM")
+        sc.channel(3, self.args.start_signal)
+        sc.channel(4, "VSW")
+        sc.timebase(t_div)
+        sc.trigger(1, 0.7, "POSitive", "AUTO")
+        sc.setup_meas(1)
+        sc.run()
+
+    # ---------------- phases ----------------
+    def phase_power(self):
+        print("\n--- Power-up (Check A) ---")
+        if not self.dry:
+            r = input("Hookup checked against the list at the top of this script? (y/n) ").strip().lower()
+            if r != "y":
+                raise Stop()
+        self.b["eload"].off()
+        for ch in (1, 2):
+            self.gen.off(ch)
+        self.gen.setup_clock(1, ADC_CLK, VDD)
+        self.gen.setup_clock(2, PWM_CLK, VDD)
+        self.dmm.setup_dcv()
+        self.sup.setup(VDD_CH, VDD, I_LIMIT, OVP)
+        rows = []
+        print(f"VDD on: {VDD} V, limit {I_LIMIT*1e3:.0f} mA")
+        self.sup.on(VDD_CH)
+        time.sleep(1.0)
+        for label, action in [("clocks off", None),
+                              ("ADC_CLK on", lambda: self.gen.on(1)),
+                              ("ADC_CLK + PWM_CLK on", lambda: self.gen.on(2))]:
+            if action:
+                action()
+                time.sleep(1.0)
+            v, i = self.guard()
+            vd = self.dmm.read()
+            rows.append({"state": label, "vdd_supply": v, "i_supply": i, "vdd_dmm": vd})
+            print(f"  {label:22s} supply {fmt(v, 1, 'V', 4)}, {fmt(i, 1e3, 'mA', 3)} | DMM {fmt(vd, 1, 'V', 4)}")
+        with open(self.out / "power.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=rows[0].keys())
+            w.writeheader()
+            w.writerows(rows)
+        self.scope_pwm_view()
+        ask("In the GUI: reset the chip, then load your safe default settings "
+            "(controller held/frozen if you normally do that).", None, self.dry)
+
+    def measure_point(self, step, s, phase, extra=None):
+        self.guard()
+        time.sleep(0.5)
+        st = self.sc.stats(n_min=self.args.n_cycles, timeout=30)
+        v, i = self.sup.read(VDD_CH)
+        vd = self.dmm.read()
+        tag = f"{phase}_{step:02d}"
+        self.sc.digitize([1, 2, 4])
+        self.sc.save_waveforms([1, 2, 4], str(self.out / tag))
+        self.sc.screenshot(self.out / f"{tag}.png")
+        self.sc.run()
+        duty, dstd, dn = st.get("duty", (None, None, None))
+        fr = st.get("freq", (None, None, None))[0]
+        vavg = st.get("vavg", (None, None, None))[0]
+        row = {"phase": phase, "step": step, "kp": s.get("kp"), "ki": s.get("ki"),
+               "sp": s.get("sp"), "off_data": s.get("od"), "adc_clk": ADC_CLK,
+               "pwm_clk": (extra or {}).get("pwm_clk", PWM_CLK),
+               "duty_pct": duty, "duty_std": dstd, "n": dn, "freq_hz": fr, "vavg_v": vavg,
+               "vdd_supply": v, "i_supply": i, "vdd_dmm": vd, "files": tag, "time": time.time()}
+        new = not self.points.exists()
+        with open(self.points, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=row.keys())
+            if new:
+                w.writeheader()
+            w.writerow(row)
+        dtxt = f"{duty:.3f} % (count {duty*5.12:.1f})" if duty is not None else "no edges (0 or 100 %?)"
+        ftxt = f"{fr/1e3:.3f} kHz" if fr else "?"
+        print(f"  duty {dtxt}, fsw {ftxt}, VDD {fmt(vd, 1, 'V', 4)}, I {fmt(i, 1e3, 'mA', 2)}")
+        if fr and abs(fr - row["pwm_clk"] / 512) / (row["pwm_clk"] / 512) > 0.02:
+            print("  NOTE: switching frequency is not PWM_CLK/512. Check the PWM_CLK cable.")
+
+    def phase_prop(self):
+        print("\n--- Proportional sweep (Ki = 0) ---")
+        steps = [{"kp": kp, "ki": 0, "sp": sp, "od": 0} for kp in KPS for sp in SETPOINTS] + EXTRA
+        for n, s in enumerate(steps, 1):
+            if n < self.args.start_step:
+                continue
+            used = ask(f"[Proportional {n}/{len(steps)}] " + gui_text(s), None, self.dry)
+            if used is None:
+                continue
+            s = {**s, **used}
+            self.measure_point(n, s, "prop")
+
+    def phase_freq(self):
+        print("\n--- Switching frequency and dead time ---")
+        used = ask("[Frequency] " + gui_text(FREQ_POINT), None, self.dry)
+        if used is None:
+            return
+        s = {**FREQ_POINT, **used}
+        for n, f in enumerate(PWM_CLKS, 1):
+            print(f"PWM_CLK = {f/1e6:g} MHz (fsw should be {f/512/1e3:.3f} kHz)")
+            self.gen.set_freq(2, f)
+            self.sc.timebase(2.5 / (f / 512) / 10)  # about 2.5 periods on screen
+            time.sleep(1.0)
+            self.measure_point(n, s, "freq", {"pwm_clk": f})
+        self.gen.set_freq(2, PWM_CLK)
+        self.sc.timebase(10e-6)
+
+    def phase_integral(self):
+        print("\n--- Integral ramps ---")
+        for n, ki in enumerate(KIS, 1):
+            if n < self.args.start_step:
+                continue
+            s = {"kp": 0, "ki": ki, "sp": RAMP_SP, "od": 0}
+            tdiv = RAMP_TDIV
+            while True:
+                used = ask(f"[Integral {n}/{len(KIS)}] HOLD the controller ({self.args.start_signal}), "
+                           f"then set Kp = 0 (or the smallest Kp allowed), Ki = {ki}, setpoint = {RAMP_SP}, "
+                           "OFF_EN = 1, OFF_DATA = LOW, and load it. Do NOT release yet.", None, self.dry)
+                if used is None:
+                    break
+                s = {**s, **used}
+                self.sc.timebase(tdiv, position=4 * tdiv)  # trigger near the left edge
+                self.sc.trigger(3, 0.7, self.args.start_edge, "NORMal")
+                self.sc.arm_single()
+                time.sleep(0.5)
+                print(f"\nScope armed on CH3 ({self.args.start_signal}, {self.args.start_edge.lower()} edge).")
+                if not self.dry:
+                    input(f"Now RELEASE the controller ({self.args.start_signal}) in the GUI, then press Enter... ")
+                if not self.sc.wait_stopped(60):
+                    print("  No trigger in 60 s. Check CH3 and the start edge (--start-edge).")
+                    if self.dry:
+                        break
+                    continue
+                tag = f"ramp_ki{ki}"
+                self.sc.save_waveforms([1, 3], str(self.out / tag))
+                self.sc.screenshot(self.out / f"{tag}.png")
+                (self.out / f"{tag}_settings.json").write_text(json.dumps({**s, "t_div": tdiv}))
+                print(f"  saved {tag}")
+                if self.dry:
+                    break
+                r = input("Did the whole ramp (start to flat top) fit on screen? "
+                          "Enter = yes | number = retry with that s/div (e.g. 0.05): ").strip()
+                if not r:
+                    break
+                try:
+                    tdiv = float(r)
+                except ValueError:
+                    break
+        self.sc.timebase(10e-6)
+        self.sc.trigger(1, 0.7, "POSitive", "AUTO")
+        self.sc.run()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true", help="no instruments; walk through the flow")
+    ap.add_argument("--phase", choices=["all", "power", "prop", "freq", "integral"], default="all")
+    ap.add_argument("--start-step", type=int, default=1, help="resume a phase at this step")
+    ap.add_argument("--n-cycles", type=int, default=100, help="cycles averaged per duty point")
+    ap.add_argument("--start-signal", default="PID_FRZ", help="label of the CH3 start signal")
+    ap.add_argument("--start-edge", default="NEGative", choices=["POSitive", "NEGative"],
+                    help="edge of the start signal when the controller is released")
+    args = ap.parse_args()
+
+    run = Run(args)
+    power_off = True
+    try:
+        if args.phase in ("all", "power"):
+            run.phase_power()
+        else:  # power must already be on from an earlier run
+            run.guard()
+            run.scope_pwm_view()
+        if args.phase in ("all", "prop"):
+            run.phase_prop()
+        if args.phase in ("all", "freq"):
+            run.phase_freq()
+        if args.phase in ("all", "integral"):
+            run.phase_integral()
+        print("\nTest 1 complete.")
+        if not args.dry_run:
+            power_off = input("Turn VDD off now? (Y/n) ").strip().lower() != "n"
+    except Stop:
+        print("\nStopped by operator.")
+    except ins.BenchError as e:
+        print(f"\nSTOPPED FOR SAFETY: {e}")
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+    finally:
+        run.shutdown(power_off)
+        print(f"Data in {run.out}")
+
+
+if __name__ == "__main__":
+    main()

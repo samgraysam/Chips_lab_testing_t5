@@ -29,6 +29,8 @@ GUI, and continues when you press Enter.
 | `scripts/find_instruments.py` | Lists VISA addresses and their `*IDN?` replies | No |
 | `scripts/check_instruments.py` | Checks the four known instruments answer | No |
 | `scripts/bench_survey.py` | Identifies every instrument, reads its settings and readings (supply outputs, e-load, scope channels and WaveGen, DMM, any generator) and lists what the test plan still needs | No |
+| `scripts/test1_digital_control.py` | Test 1 (with the power-up check): PI and DPWM transfer, switching frequency, dead time, integral ramps. Pauses for GUI settings | Yes: VDD, clocks, scope setup |
+| `scripts/instruments.py` | Drivers for the supply, generator, scope, DMM and e-load, plus a simulator for `--dry-run` | - |
 | `scripts/benchlib.py` | Shared helpers: safe queries, instrument roles, `config/bench.json`, chip constants | - |
 
 `config/bench.json` maps each bench role to its VISA address. The survey fills
