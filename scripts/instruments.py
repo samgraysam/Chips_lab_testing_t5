@@ -37,6 +37,9 @@ class _SimRes:
 
     def write(self, cmd):
         self._last = cmd
+        m2 = re.match(r"\s*:WAV\w*:SOUR\w*\s+CHAN\w*(\d)", cmd, re.I)
+        if m2:
+            _SIM_DPWM["src"] = int(m2.group(1))
         m = re.match(r"\s*VOLT\s+([-+0-9.eE]+)\s*,\s*\(@(\d+)\)", cmd, re.I)
         if m:
             _SIM_V[m.group(2)] = float(m.group(1))
@@ -44,6 +47,8 @@ class _SimRes:
     def read_raw(self):
         if self._last and self._last.upper().startswith(":DISP"):
             body = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+        elif _SIM_DPWM["on"] and self._last and "DATA" in self._last.upper():
+            body = _sim_dpwm_wave(_SIM_DPWM["src"])
         else:  # 1000 WORD points of a square wave
             body = b"".join(struct.pack("<H", 50000 if (i // 40) % 2 else 10000) for i in range(1000))
         n = str(len(body))
@@ -60,6 +65,27 @@ class _SimRes:
 
 
 _SIM_V = {}  # simulated supply set voltages by channel
+# Dry-run model of the chip for Test 2: ADC code from the voltage on supply output 2,
+# Kp 64 / setpoint 255, so c = 255 - code; HI on c - 1 counts, LO off c + 2 counts.
+_SIM_DPWM = {"on": False, "src": 1, "periods": 50, "spc": 8}
+
+
+def _sim_dpwm_wave(ch):
+    import math
+    n, spc = _SIM_DPWM["periods"], _SIM_DPWM["spc"]
+    v = _SIM_V.get("2", 0.0)
+    hi2, hi1, lo = struct.pack("<H", int(2.8 / 5e-5)), struct.pack("<H", int(1.4 / 5e-5)), struct.pack("<H", 0)
+    out = []
+    for _ in range(n):
+        code = min(max(math.floor(v * 256 / 1.4 + random.gauss(0, 0.25) + 0.3 * math.sin(v * 40)), 0), 255)
+        c = 255 - code
+        if ch == 1:   # low for 1 count, high for c - 1, low for the rest
+            on = max(c - 1, 0)
+            out.append(lo * (spc * min(c, 1)) + hi2 * (spc * on) + lo * (spc * (512 - min(c, 1) - on)))
+        else:         # LO off for c + 2 counts, on for the rest
+            off = min(c + 2, 512)
+            out.append(lo * (spc * off) + hi1 * (spc * (512 - off)))
+    return b"".join(out)
 
 
 def _sim_reply(cmd):
@@ -79,6 +105,8 @@ def _sim_reply(cmd):
     if c.startswith("MEAS:CURR?"):
         return f"{0.012 + random.uniform(-1e-4, 1e-4):.6f}"
     if c.startswith("READ?"):
+        if _SIM_DPWM["on"] and _SIM_DPWM.get("dmm_on_adc", True):
+            return f"{_SIM_V.get('2', 0.0) + random.uniform(-2e-5, 2e-5):.6f}"
         return f"{1.3995 + random.uniform(-1e-4, 1e-4):.6f}"
     if c.startswith(":MEAS") and "RES" in c:
         d = random.uniform(20, 80)
@@ -89,6 +117,9 @@ def _sim_reply(cmd):
     if c.startswith(":RST"):
         return "STOP"
     if c.startswith(":WAV") and "PRE" in c:
+        if _SIM_DPWM["on"]:
+            n = _SIM_DPWM["periods"] * 512 * _SIM_DPWM["spc"]
+            return f"1,0,{n},1,{50e-9/_SIM_DPWM['spc']:.6E},0,0,5.0E-05,0,0"
         return "1,0,1000,1,1.0E-08,-5.0E-06,0,2.5E-05,0,32768"
     if c == "*OPC?":
         return "1"
@@ -335,24 +366,29 @@ class Scope(_Driver):
         self.w(":HARDcopy:INKSaver OFF")
         Path(path).write_bytes(self.block(":DISPlay:DATA? PNG,COLor", timeout_ms=30000))
 
-    def save_waveforms(self, channels, prefix):
-        """After an acquisition has stopped: save each channel as raw WORD data
-        (<prefix>_CHn.bin) plus its preamble (<prefix>_CHn.json)."""
+    def fetch(self, ch):
+        """After an acquisition has stopped: one channel's raw WORD data and its scaling."""
         self.w(":WAVeform:POINts:MODE RAW")
         self.w(":WAVeform:FORMat WORD")
         self.w(":WAVeform:BYTeorder LSBFirst")
         self.w(":WAVeform:UNSigned 1")
+        self.w(f":WAVeform:SOURce CHANnel{ch}")
+        self.w(":WAVeform:POINts MAX")
+        pre = self.q(":WAVeform:PREamble?")
+        data = self.block(":WAVeform:DATA?", timeout_ms=120000)
+        f = [bl.num(x) for x in (pre or "").split(",")]
+        meta = {"preamble_raw": pre, "points": len(data) // 2}
+        if len(f) >= 10:
+            meta.update({"x_increment": f[4], "x_origin": f[5], "x_reference": f[6],
+                         "y_increment": f[7], "y_origin": f[8], "y_reference": f[9]})
+        return data, meta
+
+    def save_waveforms(self, channels, prefix, fetched=None):
+        """After an acquisition has stopped: save each channel as raw WORD data
+        (<prefix>_CHn.bin) plus its preamble (<prefix>_CHn.json)."""
         for ch in channels:
-            self.w(f":WAVeform:SOURce CHANnel{ch}")
-            self.w(":WAVeform:POINts MAX")
-            pre = self.q(":WAVeform:PREamble?")
-            data = self.block(":WAVeform:DATA?", timeout_ms=120000)
+            data, meta = (fetched or {}).get(ch) or self.fetch(ch)
             Path(f"{prefix}_CH{ch}.bin").write_bytes(data)
-            f = [bl.num(x) for x in (pre or "").split(",")]
-            meta = {"preamble_raw": pre, "points": len(data) // 2}
-            if len(f) >= 10:
-                meta.update({"x_increment": f[4], "x_origin": f[5], "x_reference": f[6],
-                             "y_increment": f[7], "y_origin": f[8], "y_reference": f[9]})
             Path(f"{prefix}_CH{ch}.json").write_text(json.dumps(meta, indent=1))
 
     def digitize(self, channels, timeout=30.0):
