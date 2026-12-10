@@ -88,10 +88,11 @@ KIS = [1, 2, 4]
 RAMP_SP = 128
 RAMP_TDIV = 1e-3       # s/div for the ramp capture (10 ms window); can change at the prompt
 CYCLES_ON_SCREEN = 20  # PWM periods across the 10 divisions in the duty view
-# Vertical layout: 1 V/div, each 0-1.4 V trace in its own band (top to bottom CH1..CH4).
+# Vertical layout: each trace in its own band (top to bottom CH1..CH4).
 # offset = voltage at screen centre, so a trace's 0 V sits at -offset/scale divisions.
-V_DIV = 1.0
-BAND_OFFSET = {1: -2.3, 2: -0.3, 3: 1.7, 4: 3.7}   # V: 0 V at +2.3, +0.3, -1.7, -3.7 div
+# HI_PWM is the bootstrapped high-side gate (swings to about 2 x VDD = 2.8 V), so CH1 runs at 2 V/div.
+V_DIV = {1: 2.0, 2: 1.0, 3: 1.0, 4: 1.0}
+BAND_OFFSET = {1: -4.6, 2: -0.3, 3: 1.7, 4: 3.7}   # V: 0 V at +2.3, +0.3, -1.7, -3.7 div
 
 
 def fmt(x, scale=1, unit="", nd=3):
@@ -233,7 +234,7 @@ class Run:
         sc = self.sc
         sc.high_res()
         for ch, label in ((1, "HI_PWM"), (2, "LO_PWM"), (3, self.args.start_signal), (4, "VSW")):
-            sc.channel(ch, label, v_div=V_DIV, offset=BAND_OFFSET[ch])
+            sc.channel(ch, label, v_div=V_DIV[ch], offset=BAND_OFFSET[ch])
         sc.timebase(self.duty_tdiv())
         sc.trigger(1, 0.7, "POSitive", "AUTO")
         sc.setup_meas(1, 2)   # HI_PWM duty and frequency, LO_PWM duty

@@ -249,28 +249,29 @@ class Analysis:
         best = None
         for n_ in range(0, 9):
             for off in (0, -1, -2):
-                raw = [np.floor(p["kp"] * p["error"] / 2 ** n_) + off for p in pts]
-                use = [(p, max(q, 0)) for p, q in zip(pts, raw) if q <= STEPS - 1]   # inside the 9-bit range
-                ok = sum(abs(p["count"] - q) < 0.5 for p, q in use)
-                if use and (best is None or ok / len(use) > best["matches"] / best["n"] + 1e-9):
-                    best = {"shift": n_, "offset": off, "matches": ok, "n": len(use)}
+                pred = [max(min(np.floor(p["kp"] * p["error"] / 2 ** n_), STEPS - 1) + off, 0) for p in pts]
+                ok = sum(abs(p["count"] - q) < 0.5 for p, q in zip(pts, pred))
+                if best is None or ok > best["matches"]:
+                    best = {"shift": n_, "offset": off, "matches": ok, "n": len(pts)}
         self.model = best if best and best["matches"] >= 0.7 * best["n"] else None
         if self.model:
             m_ = self.model
             for p in pts:
-                law = float(np.floor(p["kp"] * p["error"] / 2 ** m_["shift"]) + m_["offset"])
-                p["law_count_unclipped"] = law
-                p["model_count"] = min(max(law, 0.0), STEPS - 1.0)
+                c = float(np.floor(p["kp"] * p["error"] / 2 ** m_["shift"]))
+                p["c_internal"] = max(min(c, STEPS - 1), 0.0)
+                p["model_count"] = max(p["c_internal"] + m_["offset"], 0.0)
                 p["calc_duty_pct"] = 100 * p["model_count"] / STEPS
-            inside = [p for p in pts if p["law_count_unclipped"] <= STEPS - 1]
+                p["clamped"] = c > STEPS - 1
             m_["misses"] = [{"step": p["step"], "kp": p["kp"], "error": p["error"], "model": p["model_count"],
-                             "measured": round(p["count"], 2)} for p in inside if abs(p["count"] - p["model_count"]) >= 0.5]
-            over = [p for p in pts if p["law_count_unclipped"] > STEPS - 1]
-            m_["beyond_511"] = [{"step": p["step"], "kp": p["kp"], "error": p["error"],
-                                 "law": p["law_count_unclipped"], "measured": round(p["count"], 2),
-                                 "verdict": ("clamped at 511" if abs(p["count"] - (STEPS - 1)) < 1.5 else
-                                             "wrapped (law mod 512)" if abs(p["count"] - p["law_count_unclipped"] % STEPS) < 1.5
-                                             else "neither clamp nor wrap")} for p in over]
+                             "measured": round(p["count"], 2)} for p in pts if abs(p["count"] - p["model_count"]) >= 0.5]
+            m_["clamped_points"] = [{"step": p["step"], "kp": p["kp"], "error": p["error"],
+                                     "unclamped": float(np.floor(p["kp"] * p["error"] / 2 ** m_["shift"])),
+                                     "measured": round(p["count"], 2)} for p in pts if p["clamped"]]
+            # LO_PWM: off-time in counts = c + k
+            lo = [p for p in pts if p.get("duty_lo_pct") is not None and 0.05 < p["duty_lo_pct"] < 99.95]
+            if lo:
+                ks = [STEPS - p["duty_lo_pct"] / 100 * STEPS - p["c_internal"] for p in lo]
+                m_["lo_off_minus_c_counts"] = {"median": float(np.median(ks)), "min": float(min(ks)), "max": float(max(ks))}
             self.summary["integer_law"] = m_
         with open(self.out / "prop_points.csv", "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for p in pts for k in p)))
@@ -285,14 +286,14 @@ class Analysis:
         self.summary["prop_fits"] = {str(k): v for k, v in fits.items()}
         self.summary["off_data_mapping"] = self.mapping
         self.lines.append(f"Code and error sign from the data: {self.mapping['text']}")
-        self.lines.append("Proportional sweep (Ki = 0), duty count = slope x error + offset, fit on unsaturated points:")
-        for kp in kps:
+        self.lines.append("Proportional sweep (Ki = 0):")
+        for kp in ([] if self.model else kps):
             f = fits.get(kp)
             self.lines.append(f"  Kp = {kp:g}: " + (f"slope {f['slope_counts_per_lsb']:.4f} counts/LSB "
                               f"(= {f['slope_per_kp']:.4f} x Kp), offset {f['offset_counts']:+.2f} counts, "
                               f"rms residual {f['rms_residual_counts']:.2f} counts, n = {f['n']}"
                               if f else "not enough unsaturated points to fit"))
-        if "global_law" in self.summary:
+        if "global_law" in self.summary and not self.model:
             gl = self.summary["global_law"]
             self.lines.append(f"  All Kp together: count = {gl['g_counts_per_kp_lsb']:.4f} x Kp x error "
                               f"{gl['offset_counts']:+.2f}")
@@ -304,11 +305,16 @@ class Analysis:
             for mm in m_["misses"]:
                 self.lines.append(f"    miss: step {mm['step']}, Kp {mm['kp']:g}, error {mm['error']:+.0f}: "
                                   f"law {mm['model']:.0f}, measured {mm['measured']:.2f}")
-            for mm in m_["beyond_511"]:
-                self.lines.append(f"    past full scale: Kp {mm['kp']:g}, error {mm['error']:+.0f}: law {mm['law']:.0f}, "
-                                  f"measured {mm['measured']:.1f} counts -> {mm['verdict']}")
-            self.lines.append(f"  Calculated duty: D = (floor(Kp x (setpoint - code) / {2**m_['shift']})"
-                              f"{off}) / 512, limited to 0 ... 511/512")
+            if m_.get("clamped_points"):
+                self.lines.append("    above full scale (internal count would pass 511): " + ", ".join(
+                    f"Kp {mm['kp']:g} err {mm['error']:+.0f} ({mm['unclamped']:.0f}) -> {mm['measured']:.1f}"
+                    for mm in m_["clamped_points"]) + ": the count clamps, it does not wrap.")
+            self.lines.append(f"  Calculated duty: c = min(floor(Kp x (setpoint - code) / {2**m_['shift']}), 511), "
+                              f"D_HI = (c{off}) / 512 (0 if negative)")
+            if m_.get("lo_off_minus_c_counts"):
+                k = m_["lo_off_minus_c_counts"]
+                self.lines.append(f"  LO_PWM off time = c + {k['median']:.2f} counts (range {k['min']:.2f} to {k['max']:.2f}), "
+                                  f"so D_LO = ({STEPS:.0f} - c - {k['median']:.0f}) / 512")
         # LO_PWM and dead time
         both = [p for p in pts if p.get("duty_lo_pct") is not None and 0.5 < p["duty_pct"] < 99.5]
         if both:
@@ -337,9 +343,8 @@ class Analysis:
         if neg:
             self.lines.append("  Zero / negative error: " + ", ".join(
                 f"Kp {p['kp']:g} err {p['error']:+.0f} -> {p['count']:.1f}" for p in neg))
-        sat = [p for p in pts if p["count"] >= STEPS - 2]
-        if sat:
-            self.lines.append("  Saturated at 100 %: " + ", ".join(f"Kp {p['kp']:g} err {p['error']:+.0f}" for p in sat))
+        top = max(p["count"] for p in pts)
+        self.lines.append(f"  Largest HI_PWM duty measured: {top:.1f} counts ({100*top/STEPS:.2f} %)")
         self.lines.append("")
         self.pts, self.fits, self.kps = pts, fits, kps
         return True
@@ -392,7 +397,8 @@ class Analysis:
         h, l = ax.get_legend_handles_labels()
         ax.legend(h, l, frameon=False, fontsize=8, loc="upper left")
         off = f" {m_['offset']:+d}" if m_["offset"] else ""
-        ax.text(0.98, 0.30, f"calculated D = (⌊Kp·(SP − code) / {2**m_['shift']}⌋{off}) / 512\n"
+        ax.text(0.98, 0.30, f"c = min(⌊Kp·(SP − code) / {2**m_['shift']}⌋, 511)\n"
+                f"calculated D = (c{off}) / 512\n"
                 "filled: HI_PWM duty\nopen: 100 % − LO_PWM duty",
                 transform=ax.transAxes, ha="right", va="top", fontsize=8, color=INK2)
         style(ax, "(a) Measured vs calculated duty, Ki = 0", "Calculated duty (%)", "Measured duty (%)")
@@ -507,6 +513,7 @@ class Analysis:
                 od_ = 1 if str(st.get("od")) in ("1", "1.0", "True") else 0
                 code_ = m_["code_high"] if od_ else 255 - m_["code_high"]
                 err = m_["sign"] * ((fnum(st.get("sp")) or 0) - code_)
+                r["error"] = float(err)
                 if ki and err:
                     r["slope_per_ki_per_error"] = float(a / (ki * err))
                 r["fit"] = (float(a), float(b), float(n_conv[m][0]), float(n_conv[m][-1]))
@@ -530,6 +537,8 @@ class Analysis:
             if r.get("count_before_start") is not None:
                 txt += f"before start {r['count_before_start']:.1f}, "
             txt += f"final {r['count_final']:.1f} counts"
+            if "slope_per_ki_per_error" in r:
+                r["integral_shift"] = int(round(-np.log2(r["slope_per_ki_per_error"])))
             if "slope_counts_per_conv" in r:
                 txt += (f", ramp {r['slope_counts_per_conv']:.3f} counts/conversion"
                         + (f" (= {r['slope_per_ki_per_error']:.5f} x Ki x error)" if "slope_per_ki_per_error" in r else "")
@@ -539,6 +548,13 @@ class Analysis:
             if r["samples_per_period"] < 100:
                 txt += f"  [only {r['samples_per_period']:.0f} samples per period: duty resolution is coarse]"
             self.lines.append(txt)
+        sh = [r["integral_shift"] for r in out if "integral_shift" in r]
+        if sh and len(set(sh)) == 1:
+            self.lines.append(f"  Integral law: each PI update adds Ki x error / {2**sh[0]} counts "
+                              + ", ".join(f"(Ki {r['ki']:g}: expected {r['ki'] * r['error'] / 2**sh[0]:.1f}, "
+                                          f"measured {r['slope_counts_per_conv']:.2f})" for r in out
+                                          if "slope_counts_per_conv" in r))
+            self.summary["integral_shift"] = sh[0]
         if out and all(r.get("count_before_start") is not None for r in out):
             moved = [r for r in out if r.get("count_before_start", 0) > 3]
             self.lines.append("  Before PID_FRZ went low the duty was "
@@ -554,7 +570,13 @@ class Analysis:
         for i, r in enumerate(sorted(self.ramp_data, key=lambda r: r["ki"] or 0)):
             c = COLORS[i % 4]
             ax.step(r["x"], r["y"], where="mid", color=c, linewidth=1.5, label=f"Ki = {r['ki']:g}")
-            if "fit" in r:
+            sh = self.summary.get("integral_shift")
+            if sh is not None and r.get("error") and r.get("ki"):
+                top = self.summary.get("integer_law", {}).get("offset", -1) + STEPS - 1
+                xx = np.linspace(0, top / (r["ki"] * r["error"] / 2 ** sh), 50)
+                ax.plot(xx, np.minimum(r["ki"] * r["error"] / 2 ** sh * xx, top), color=INK, linewidth=1,
+                        linestyle="--", label="calculated" if i == 0 else None)
+            elif "fit" in r:
                 a, b, x0, x1 = r["fit"]
                 xx = np.array([x0, x1])
                 ax.plot(xx, a * xx + b, color=INK, linewidth=1, linestyle="--")
@@ -565,6 +587,10 @@ class Analysis:
         ax.axvline(0, color="#999999", linewidth=0.8, linestyle=":")
         ax.text(0, 1.0, " PID_FRZ low", transform=ax.get_xaxis_transform(), fontsize=8, color=INK2, va="top")
         ax.legend(frameon=False, fontsize=9, loc="lower right")
+        sh = self.summary.get("integral_shift")
+        if sh is not None:
+            ax.text(0.98, 0.42, f"calculated: + Ki·(SP − code) / {2**sh}\ncounts per PI update",
+                    transform=ax.transAxes, ha="right", va="top", fontsize=8, color=INK2)
         ax.set_ylim(-10, STEPS + 30)
         style(ax, "(b) Duty count after PID_FRZ goes low, Kp = 0",
               "Conversions since start (22 ADC_CLK cycles each)", "Duty count (of 512)")
