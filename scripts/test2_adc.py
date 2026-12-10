@@ -17,10 +17,10 @@ so swapped probes are handled.
 Stages
   1 check    0 V and VDD; stops if the ADC input source carries current (something
              else on the board is driving the node) or the DMM does not follow.
-  2 coarse   0 V to VDD in 4 mV steps at ADC_CLK 1 MHz: where the codes run from
+  2 coarse   0 V to VDD in 10 mV steps at ADC_CLK 1 MHz: where the codes run from
              0 to 255 (bench: about 0.45 to 0.8 V), plus offset and gain.
-  3 fine     that window in the finest supply steps (asked 0.5 mV; the E36441A
-             lands about every 2 mV), at each ADC_CLK. Transitions from per-period
+  3 fine     that window in 2 mV steps (the E36441A output lands about every
+             2 mV), at each ADC_CLK. Transitions from per-period
              code histograms: offset, gain, INL, and DNL as far as the steps allow.
   4 density  (--density) DNL and INL by the code-density method: the scope's
              WaveGen sweeps a 1597 Hz triangle a little past both ends of the
@@ -72,8 +72,8 @@ ADC_I_MAX = 0.005           # A: a chip input draws ~0; more = something else dr
 PWM_CLK = 20e6              # Hz -> fsw 39.06 kHz, 1 count = 50 ns
 ADC_CLKS = [1e6, 20e6]
 KI, SP = 0, 255
-COARSE_STEP = 0.004         # V
-FINE_STEP = 0.0005          # V asked; the supply's own resolution decides what lands
+COARSE_STEP = 0.010         # V (only finds the window; the fine sweep does the work)
+FINE_STEP = 0.002           # V: the E36441A output lands about every 2 mV, so finer asks just repeat
 WINDOW_PAD = 0.015          # V added each side of where the codes move
 PERIODS = 50                # switching periods per DC point
 DENSITY_HITS = 100          # target periods per code in the density test
@@ -426,7 +426,7 @@ def main():
     ap.add_argument("--kp", type=int, default=128, help="Kp programmed in the GUI (64 or more; default 128)")
     ap.add_argument("--window", type=float, nargs=2, metavar=("V_LOW", "V_HIGH"),
                     help="skip the coarse scan and use this input range")
-    ap.add_argument("--fine-step", type=float, default=FINE_STEP, help="fine step in V (default 0.0005)")
+    ap.add_argument("--fine-step", type=float, default=FINE_STEP, help="fine step in V (default 0.002)")
     ap.add_argument("--density", action="store_true", help="add the code-density test (WaveGen into the buffer input)")
     ap.add_argument("--density-hits", type=int, default=DENSITY_HITS, help="hits per code for --density (default 100)")
     ap.add_argument("--no-fine", action="store_true", help="skip the fine DC sweep")
