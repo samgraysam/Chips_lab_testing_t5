@@ -26,10 +26,11 @@ Stages
              WaveGen sweeps a 1597 Hz triangle a little past both ends of the
              window into a HIGH-IMPEDANCE input (the buffer input). Each capture
              of 50 switching periods samples the whole range about twice, and the
-             code of every period is counted.
-ADC_CLK: 5 and 20 MHz. At 1 MHz the ADC froze at random (the duty stopped following
-the input until the clock frequency was changed), so 1 MHz is not used. 100 hits per code: DNL to about
+             code of every period is counted. 100 hits per code: DNL to about
              0.1 LSB and INL to about 0.4 LSB; --density-hits 300 for ~0.25 LSB.
+
+ADC_CLK: 5 and 20 MHz. At 1 MHz the ADC froze at random (the duty stopped following
+the input until the clock frequency was changed), so 1 MHz is not used.
 
 Chip GUI v3.5 (Board over USB), once: OE ON, ADC_CLK Off/External, PROG_CLK
 1 MHz, PROG_LOAD 10 us, OFF_EN LOW, PID_FRZ HIGH, SW0 down/up, Kp 128 / Ki 0 /
