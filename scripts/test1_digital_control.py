@@ -17,8 +17,9 @@ Chip GUI v3.5 on the laptop (Board over USB):
     (--offdata-ch, default 2): 0 V = code 0, VDD = code 255. ARST follows PYNQ switch SW0 (down = reset) and
     reloads the chip's default Kp/Ki/setpoint, so SW0 is only used BEFORE
     programming, never after. Reset loads Kp 18 / Ki 2, so each new setting
-    is: PID_FRZ HIGH, SW0 down/up, program, PID_FRZ LOW. The freeze keeps the
-    default Ki from winding up the integrator before the new values load.
+    is: PID_FRZ HIGH, SW0 down/up, program, PID_FRZ LOW. PID_FRZ stops both the
+    output update and the integral accumulation, so the default Ki can't wind
+    up the integrator before the new values load.
 Board state for this test:
     inductor OUT (W7-W8 wire removed), e-load disconnected,
     JP8 open (the generator drives ADC_CLK), JP1-JP6 fitted,
@@ -302,9 +303,10 @@ class Run:
         err = (s.get("sp") or 0) - (255 if s.get("od") else 0)
         if (phase == "prop" and duty is not None and duty > 95 and (s.get("ki") or 0) == 0
                 and (s.get("kp") or 0) * err <= 64):
-            print("  WARNING: duty is near 100 % for a small Kp x error. The integrator probably kept\n"
-                  "  running while frozen (default Ki = 2 after reset), so Ki = 0 points are not clean.\n"
-                  "  Type q at the next prompt and send the run folder before continuing.")
+            print("  WARNING: duty is near 100 % for a small Kp x error. The integrator was not at zero:\n"
+                  "  check that PID_FRZ was HIGH before SW0 and stayed HIGH until after PROG_LOAD.\n"
+                  "  To redo it: q, then rerun with --phase prop --start-step N (N = this step).\n"
+                  "  If it happens again, send the run folder.")
         if fr and abs(fr - row["pwm_clk"] / 512) / (row["pwm_clk"] / 512) > 0.02:
             print("  NOTE: switching frequency is not PWM_CLK/512. Check the PWM_CLK cable.")
 
