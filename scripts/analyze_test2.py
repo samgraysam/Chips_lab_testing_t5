@@ -197,6 +197,7 @@ class Analysis:
                             r["stage"] = "fine"
                         rows.append(r)
         self.check = [r for r in rows if r["stage"] == "check"]
+        self.events = [r for r in rows if r["stage"].startswith(("frozen", "shoot_through"))]
         group = lambda stage: {float(r["adc_clk"]): [x for x in rows if x["stage"] == stage and float(x["adc_clk"]) == float(r["adc_clk"])]
                                for r in rows if r["stage"] == stage}
         self.coarse = {c: DCSweep(c, rs, self.vdd) for c, rs in sorted(group("coarse").items())}
@@ -214,7 +215,12 @@ class Analysis:
         for r in self.check:
             L.append(f"Check: input {fnum(r['v_in']):.4f} V -> code {fnum(r['code_mean']):.2f}"
                      + (f", ADC input source {fnum(r['i_supply2'])*1e3:.1f} mA" if fnum(r.get('i_supply2')) is not None else ""))
-        summ = {"run": self.run.name, "dry_run": self.dry, "vdd": self.vdd, "coarse": [], "fine": [], "density": []}
+        for e in self.events:
+            kind = "Shoot-through" if e["stage"] == "shoot_through" else f"Freeze ({e['stage'][7:]})"
+            L.append(f"{kind} at input {fnum(e['v_in']) if fnum(e['v_in']) is not None else float('nan'):.4f} V, "
+                     f"point {e['n']}")
+        summ = {"run": self.run.name, "dry_run": self.dry, "vdd": self.vdd, "coarse": [], "fine": [], "density": [],
+                "events": [{"stage": e["stage"], "v_in": fnum(e["v_in"]), "n": e["n"]} for e in self.events]}
         for name, group in (("coarse", self.coarse), ("fine", self.fine)):
             for clk, s in group.items():
                 r = s.analyse()
@@ -244,13 +250,16 @@ class Analysis:
             r = d.r
             summ["density"].append(r)
             L.append("")
+            if not r["mean_hits_per_code"]:
+                L.append(f"Code density, ADC_CLK {mhz(clk)}: no hits recorded")
+                continue
             L.append(f"Code density, ADC_CLK {mhz(clk)}: {r['periods']} periods, {r['mean_hits_per_code']:.0f} hits "
                      f"per code (DNL uncertainty about {r['dnl_noise_lsb']:.2f} LSB)")
             L.append(f"  DNL {r['dnl_min']:+.2f} to {r['dnl_max']:+.2f} LSB; INL {r['inl_min']:+.2f} to "
                      f"{r['inl_max']:+.2f} LSB (rms {r['inl_rms']:.2f})")
             L.append(f"  missing codes: {', '.join(map(str, r['missing_codes'])) if r['missing_codes'] else 'none'}")
-            if min(r["end_hits"]) < 2 * r["mean_hits_per_code"]:
-                L.append("  WARNING: the triangle barely reaches code 0 or 255; widen the window so it overdrives both ends")
+            if r["end_hits"][0] < 2 * r["mean_hits_per_code"]:
+                L.append("  WARNING: the triangle barely reaches the bottom code; lower the window start")
         tr = []
         for clk, s in self.fine.items():
             if hasattr(s, "dnl"):
