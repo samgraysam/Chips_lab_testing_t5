@@ -37,6 +37,9 @@ class _SimRes:
 
     def write(self, cmd):
         self._last = cmd
+        m = re.match(r"\s*VOLT\s+([-+0-9.eE]+)\s*,\s*\(@(\d+)\)", cmd, re.I)
+        if m:
+            _SIM_V[m.group(2)] = float(m.group(1))
 
     def read_raw(self):
         if self._last and self._last.upper().startswith(":DISP"):
@@ -56,8 +59,17 @@ class _SimRes:
         pass
 
 
+_SIM_V = {}  # simulated supply set voltages by channel
+
+
 def _sim_reply(cmd):
     c = cmd.strip().upper()
+    ch = re.search(r"\(@(\d+)\)", c)
+    ch = ch.group(1) if ch else "1"
+    if c.startswith("MEAS:VOLT?") and ch != "1":
+        return f"{_SIM_V.get(ch, 0.0) + random.uniform(-1e-3, 1e-3):.5f}"
+    if c.startswith("MEAS:CURR?") and ch != "1":
+        return f"{random.uniform(0, 2e-5):.6f}"
     if c == "*IDN?":
         return "SIMULATED,SIM,0,0"
     if "ERR?" in c:

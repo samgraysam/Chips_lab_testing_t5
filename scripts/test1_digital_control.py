@@ -10,17 +10,24 @@ Chip GUI v3.5 on the laptop (Board over USB):
     Logic level OE ON, ADC_CLK "Off / External", PROG_CLK 1 MHz,
     PROG_LOAD period 10 us (the chip syncs PROG_LOAD to ADC_CLK, so at
     1 MHz ADC_CLK the 1 us default is too short), OFF_EN HIGH.
-    v3.5 always drives OFF_DATA LOW, so with OFF_EN HIGH the code is 0 and
-    error = setpoint. ARST follows PYNQ switch SW0 (down = reset) and
+    OFF_EN HIGH makes the controller use OFF_DATA instead of the ADC. A
+    constant level on OFF_DATA gives code 0 (low) or 255 (high); in between
+    is not a valid logic level and is never used. v3.5 can only hold
+    OFF_DATA low, so this script drives it from a supply output instead
+    (--offdata-ch, default 2): 0 V = code 0, VDD = code 255. ARST follows PYNQ switch SW0 (down = reset) and
     reloads the chip's default Kp/Ki/setpoint, so SW0 is only used BEFORE
     programming, never after. The controller is held with PID_FRZ HIGH and
     started by clicking PID_FRZ to LOW.
 Board state for this test:
     inductor OUT (W7-W8 wire removed), e-load disconnected,
-    JP8 open (the generator drives ADC_CLK), JP1-JP7 fitted.
+    JP8 open (the generator drives ADC_CLK), JP1-JP6 fitted,
+    JP7 REMOVED (disconnects the GUI's OFF_DATA so the supply can drive it).
 Probes:
     CH1 HI_PWM, CH2 LO_PWM, CH3 PID_FRZ, CH4 VSW.
     DMM on the 1.4V test point. Supply output 1 to J1 and J2.
+    Supply output 2 (+) through a 1 kohm series resistor to the OFF_DATA
+    test point (chip side of JP7), (-) to a board ground test point.
+    With --offdata-ch 0 the GUI drives OFF_DATA (JP7 fitted, code 0 only).
     Generator CH1 -> carrier J11 (ADC_CLK), CH2 -> carrier J9 (PWM_CLK).
 
 Phases (each can be run alone with --phase):
@@ -61,10 +68,12 @@ VDD_CH = 1
 
 KPS = [1, 2, 4, 8]
 SETPOINTS = [32, 64, 128, 192, 255]
-EXTRA = [  # optional, needs OFF_DATA hand-wired high (code 255): zero and negative error
-    {"kp": 4, "ki": 0, "sp": 255, "od": 1},
-    {"kp": 4, "ki": 0, "sp": 128, "od": 1},
+EXTRA = [  # OFF_DATA high (code 255): zero error and negative error at each Kp
+    {"kp": kp, "ki": 0, "sp": sp, "od": 1} for kp in KPS for sp in (255, 128)
 ]
+OD_LOW, OD_HIGH = 0.0, VDD   # V on OFF_DATA for code 0 / code 255
+OD_ILIM = 0.005              # A, current limit on the OFF_DATA output
+OD_I_ABORT = 0.001           # A, a CMOS input draws ~0; more means JP7 still fitted or a short
 FREQ_POINT = {"kp": 4, "ki": 0, "sp": 128, "od": 0}
 PWM_CLKS = [1e6, 5e6, 20e6]
 KIS = [1, 2, 4]
@@ -121,10 +130,12 @@ class Run:
         self.sup, self.gen, self.sc, self.dmm = (self.b["supply"], self.b["generator"],
                                                   self.b["scope"], self.b["dmm"])
         self.points = self.out / "points.csv"
+        self.od_on, self.od_level = False, 0
         meta = {"test": "test1_digital_control", "dry_run": self.dry,
                 "settings": {"VDD": VDD, "I_LIMIT": I_LIMIT, "ADC_CLK": ADC_CLK, "PWM_CLK": PWM_CLK},
                 "instruments": {k: v.idn for k, v in self.b.items()},
-                "start_signal": args.start_signal}
+                "start_signal": args.start_signal, "offdata_ch": args.offdata_ch,
+                "od_levels_v": [OD_LOW, OD_HIGH]}
         (self.out / "run.json").write_text(json.dumps(meta, indent=2))
         print(f"Saving to {self.out}")
 
@@ -135,11 +146,58 @@ class Run:
             raise ins.BenchError(f"supply current {i*1e3:.1f} mA is above {I_ABORT*1e3:.0f} mA")
         if v is not None and abs(v - VDD) > 0.05:
             raise ins.BenchError(f"VDD reads {v:.3f} V, expected {VDD} V (current limit hit?)")
+        if self.od_on:
+            self.check_od()
+        return v, i
+
+    # ---------------- OFF_DATA from the supply ----------------
+    def od_start(self):
+        """Turn the OFF_DATA output on at 0 V. Only ever with VDD already on."""
+        ch = self.args.offdata_ch
+        if not ch or self.od_on:
+            return
+        v, _ = self.sup.read(VDD_CH)
+        if not self.dry and (v is None or abs(v - VDD) > 0.05):
+            raise ins.BenchError("VDD is not on, so OFF_DATA is not driven (it would back-power the chip)")
+        self.sup.setup(ch, OD_LOW, OD_ILIM, OVP)
+        self.sup.on(ch)
+        self.od_on, self.od_level = True, 0
+        time.sleep(0.3)
+        self.check_od()
+        print(f"OFF_DATA driven by supply output {ch}: {OD_LOW:.2f} V (code 0)")
+
+    def set_od(self, level):
+        """level 0 -> code 0, 1 -> code 255."""
+        if not self.args.offdata_ch:
+            return
+        self.od_start()
+        if level == self.od_level:
+            return
+        volts = OD_HIGH if level else OD_LOW
+        self.sup.set_volts(self.args.offdata_ch, volts)
+        self.od_level = level
+        time.sleep(0.3)
+        self.check_od()
+        print(f"Script set OFF_DATA = {volts:.2f} V (code {255 if level else 0})")
+
+    def check_od(self):
+        v, i = self.sup.read(self.args.offdata_ch)
+        want = OD_HIGH if self.od_level else OD_LOW
+        if i is not None and i > OD_I_ABORT:
+            raise ins.BenchError(f"OFF_DATA output draws {i*1e3:.2f} mA. Is JP7 still fitted? "
+                                 "(the GUI's driver would be fighting the supply)")
+        if v is not None and abs(v - want) > 0.05:
+            raise ins.BenchError(f"OFF_DATA output reads {v:.3f} V, expected {want:.2f} V "
+                                 "(current limit hit: JP7 fitted or a short?)")
         return v, i
 
     def shutdown(self, power_off):
-        print("\nShutting down: PWM_CLK off, ADC_CLK off" + (", VDD off" if power_off else ""))
-        for f in (lambda: self.gen.off(2), lambda: self.gen.off(1),
+        od = self.args.offdata_ch
+        print("\nShutting down: PWM_CLK off, ADC_CLK off"
+              + (", OFF_DATA output off, VDD off" if power_off else ", OFF_DATA set to 0 V"))
+        od_off = (lambda: None) if not (od and self.od_on) else (
+            (lambda: self.sup.off(od)) if power_off else (lambda: self.sup.set_volts(od, OD_LOW)))
+        for f in (lambda: self.gen.off(2), lambda: self.gen.off(1), od_off,  # OFF_DATA before VDD
                   (lambda: self.sup.off(VDD_CH)) if power_off else (lambda: None),
                   self.sc.run):
             try:
@@ -166,6 +224,9 @@ class Run:
     def phase_power(self):
         print("\n--- Power-up (Check A) ---")
         if not self.dry:
+            if self.args.offdata_ch:
+                print(f"OFF_DATA will be driven by supply output {self.args.offdata_ch}: "
+                      "JP7 must be removed and output 2 wired through 1 kohm to the OFF_DATA test point.")
             r = input("Hookup checked against the list at the top of this script? (y/n) ").strip().lower()
             if r != "y":
                 raise Stop()
@@ -180,6 +241,7 @@ class Run:
         print(f"VDD on: {VDD} V, limit {I_LIMIT*1e3:.0f} mA")
         self.sup.on(VDD_CH)
         time.sleep(1.0)
+        self.od_start()
         for label, action in [("clocks off", None),
                               ("ADC_CLK on", lambda: self.gen.on(1)),
                               ("ADC_CLK + PWM_CLK on", lambda: self.gen.on(2))]:
@@ -197,7 +259,7 @@ class Run:
         self.scope_pwm_view()
         ask("Set up the GUI (v3.5, Board over USB):\n"
             "  1. Logic level OE: ON.  ADC_CLK: Off / External.  PROG_CLK: 1 MHz.  PROG_LOAD period: 10 us.\n"
-            "  2. PID_FRZ HIGH (frozen).  OFF_EN HIGH.\n"
+            "  2. PID_FRZ HIGH (frozen).  OFF_EN HIGH.  (OFF_DATA in the GUI does nothing with JP7 out.)\n"
             "  3. PYNQ SW0 down, then up (resets the chip and clears the integrator).\n"
             "From here on, do not touch SW0 until the integral phase tells you to.", None, self.dry)
 
@@ -206,6 +268,7 @@ class Run:
         time.sleep(0.5)
         st = self.sc.stats(n_min=self.args.n_cycles, timeout=30)
         v, i = self.sup.read(VDD_CH)
+        vod = self.sup.read(self.args.offdata_ch)[0] if self.od_on else None
         vd = self.dmm.read()
         tag = f"{phase}_{step:02d}"
         self.sc.digitize([1, 2, 4])
@@ -216,7 +279,7 @@ class Run:
         fr = st.get("freq", (None, None, None))[0]
         vavg = st.get("vavg", (None, None, None))[0]
         row = {"phase": phase, "step": step, "kp": s.get("kp"), "ki": s.get("ki"),
-               "sp": s.get("sp"), "off_data": s.get("od"), "adc_clk": ADC_CLK,
+               "sp": s.get("sp"), "off_data": s.get("od"), "v_offdata": vod, "adc_clk": ADC_CLK,
                "pwm_clk": (extra or {}).get("pwm_clk", PWM_CLK),
                "duty_pct": duty, "duty_std": dstd, "n": dn, "freq_hz": fr, "vavg_v": vavg,
                "vdd_supply": v, "i_supply": i, "vdd_dmm": vd, "files": tag, "time": time.time()}
@@ -239,12 +302,14 @@ class Run:
             if n < self.args.start_step:
                 continue
             text = f"[Proportional {n}/{len(steps)}] " + gui_text(s)
-            if s.get("od"):
-                text = (f"[Proportional {n}/{len(steps)}] OPTIONAL (code 255): v3.5 can't drive OFF_DATA high. "
-                        "To run this step, PID_FRZ HIGH, remove JP7 and jumper the OFF_DATA test point "
-                        "to the 1.4V test point. Type s to skip.\n" + gui_text(s) +
-                        ("\n(After the last of these steps: remove the jumper and refit JP7.)"
-                         if n == len(steps) else ""))
+            if s.get("od") and self.args.offdata_ch:
+                self.set_od(1)
+                text += f"\n(Code 255: error = {s['sp'] - 255}.)"
+            elif s.get("od"):
+                text = (f"[Proportional {n}/{len(steps)}] OPTIONAL (code 255): run without --offdata-ch 0 "
+                        "to have the script drive OFF_DATA high. Type s to skip.\n" + gui_text(s))
+            else:
+                self.set_od(0)
             used = ask(text, None, self.dry)
             if used is None:
                 continue
@@ -253,6 +318,7 @@ class Run:
 
     def phase_freq(self):
         print("\n--- Switching frequency and dead time ---")
+        self.set_od(0)
         used = ask("[Frequency] " + gui_text(FREQ_POINT), None, self.dry)
         if used is None:
             return
@@ -268,6 +334,7 @@ class Run:
 
     def phase_integral(self):
         print("\n--- Integral ramps ---")
+        self.set_od(0)
         for n, ki in enumerate(KIS, 1):
             if n < self.args.start_step:
                 continue
@@ -318,6 +385,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="no instruments; walk through the flow")
     ap.add_argument("--phase", choices=["all", "power", "prop", "freq", "integral"], default="all")
+    ap.add_argument("--offdata-ch", type=int, default=2, choices=[0, 2, 3, 4],
+                    help="supply output driving OFF_DATA (JP7 removed); 0 = GUI drives it (code 0 only)")
     ap.add_argument("--start-step", type=int, default=1, help="resume a phase at this step")
     ap.add_argument("--n-cycles", type=int, default=100, help="cycles averaged per duty point")
     ap.add_argument("--start-signal", default="PID_FRZ", help="label of the CH3 start signal")
@@ -332,6 +401,7 @@ def main():
             run.phase_power()
         else:  # power must already be on from an earlier run
             run.guard()
+            run.od_start()
             run.scope_pwm_view()
         if args.phase in ("all", "prop"):
             run.phase_prop()
