@@ -17,7 +17,7 @@ so swapped probes are handled.
 Stages
   1 check    0 V and VDD; stops if the ADC input source carries current (something
              else on the board is driving the node) or the DMM does not follow.
-  2 coarse   0 V to VDD in 10 mV steps at ADC_CLK 1 MHz: where the codes run from
+  2 coarse   0 V to VDD in 10 mV steps at the first ADC_CLK (5 MHz): where the codes run from
              0 to 255 (bench: about 0.45 to 0.8 V), plus offset and gain.
   3 fine     that window in 2 mV steps (the E36441A output lands about every
              2 mV), at each ADC_CLK. Transitions from per-period
@@ -26,7 +26,9 @@ Stages
              WaveGen sweeps a 1597 Hz triangle a little past both ends of the
              window into a HIGH-IMPEDANCE input (the buffer input). Each capture
              of 50 switching periods samples the whole range about twice, and the
-             code of every period is counted. 100 hits per code: DNL to about
+             code of every period is counted.
+ADC_CLK: 5 and 20 MHz. At 1 MHz the ADC froze at random (the duty stopped following
+the input until the clock frequency was changed), so 1 MHz is not used. 100 hits per code: DNL to about
              0.1 LSB and INL to about 0.4 LSB; --density-hits 300 for ~0.25 LSB.
 
 Chip GUI v3.5 (Board over USB), once: OE ON, ADC_CLK Off/External, PROG_CLK
@@ -70,7 +72,7 @@ ADC_ILIM = 0.100            # A limit on the ADC input output
 ADC_OVP = 1.50              # V: the ADC input never goes above VDD
 ADC_I_MAX = 0.005           # A: a chip input draws ~0; more = something else drives the node
 PWM_CLK = 20e6              # Hz -> fsw 39.06 kHz, 1 count = 50 ns
-ADC_CLKS = [1e6, 20e6]
+ADC_CLKS = [5e6, 20e6]      # 1 MHz freezes the ADC at random (bench, 12/10); 5 MHz clears and avoids it
 KI, SP = 0, 255
 COARSE_STEP = 0.010         # V (only finds the window; the fine sweep does the work)
 FINE_STEP = 0.002           # V: the E36441A output lands about every 2 mV, so finer asks just repeat
@@ -503,7 +505,7 @@ class Run:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="no instruments: simulated chip and bench")
-    ap.add_argument("--clocks", type=float, nargs="+", default=ADC_CLKS, help="ADC_CLK values in Hz (default 1e6 2e7)")
+    ap.add_argument("--clocks", type=float, nargs="+", default=ADC_CLKS, help="ADC_CLK values in Hz (default 5e6 2e7; the first is used for the check and coarse scan)")
     ap.add_argument("--kp", type=int, default=128, help="Kp programmed in the GUI (64 or more; default 128)")
     ap.add_argument("--window", type=float, nargs=2, metavar=("V_LOW", "V_HIGH"),
                     help="skip the coarse scan and use this input range")
