@@ -255,7 +255,7 @@ class Run:
     def capture_codes(self, min_periods, max_captures=20, save_tag=None):
         codes, spc = [], 0.0
         for k in range(max_captures):
-            self.sc.digitize([1, 2])
+            self.sc.digitize([1, 2, 3, 4])   # all four, so ADC_IN_CHIP and ADC_CLK stay on screen
             d1, m1 = self.sc.fetch(1)
             d2, m2 = self.sc.fetch(2)
             v1, dt = to_volts(d1, m1)
@@ -290,6 +290,44 @@ class Run:
             if new:
                 w.writeheader()
             w.writerow(row)
+
+    def clk_check(self):
+        """ADC_CLK on CH4 should swing 0 to VDD. A generator set for a 50 ohm load into an
+        unterminated input doubles the swing and drives the pin above VDD."""
+        top = bl.num(self.sc.q(":MEASure:VMAX? CHANnel4", timeout_ms=5000))
+        f = bl.num(self.sc.q(":MEASure:FREQuency? CHANnel4", timeout_ms=5000))
+        if top is None or top > 1e30:
+            print("  ADC_CLK (CH4): no reading. Is the probe on ADC_CLK?")
+            return
+        print(f"  ADC_CLK (CH4): high level {top:.2f} V, {fmt(f, 1e-6, 'MHz', 3)}")
+        if top > VDD + 0.25:
+            print("  WARNING: ADC_CLK goes above VDD. The input is not 50-ohm terminated, so the generator's\n"
+                  "  50-ohm setting doubles the swing. Stop (q) and tell Claude; the clock level must be fixed first.")
+
+    def frozen(self, recent):
+        """The loop has stopped updating: the same single code, with no noise at all, while the
+        input moved by 50 mV or more (codes 0 and 255 excepted: the ends of the range sit still)."""
+        if not recent or (recent[-1]["code_std"] or 0) != 0 or recent[-1]["code_mean"] in (0.0, 255.0, None):
+            return False
+        run = []
+        for r in reversed(recent):
+            if r["hist"] != recent[-1]["hist"] or (r["code_std"] or 0) != 0:
+                break
+            run.append(r)
+        vs = [r["v_in"] for r in run if r["v_in"] is not None]
+        return len(vs) >= 4 and max(vs) - min(vs) >= 0.05
+
+    def recover(self, stage):
+        print("\n  The duty has frozen: every period shows the same code with no noise while the input moves.")
+        self.clk_check()
+        ask("The chip's conversion / PI loop has stopped updating. Before recovering, look at the scope:\n"
+            "  - CH4 ADC_CLK: still switching? Note its high level.\n"
+            "  - CH3 ADC_IN_CHIP: following the input?\n"
+            "Then recover it the usual way: PID_FRZ HIGH, SW0 down/up, program Kp/Ki/setpoint again, PID_FRZ LOW.\n"
+            "Enter = recovered (the script repeats the last points) | q = stop and send the run", self.dry)
+        self.log({"stage": f"frozen_{stage}", "n": self.n, "adc_clk": None, "v_set": None, "v_in": None,
+                  "v_supply2": None, "i_supply2": None, "periods": 0, "samples_per_count": None,
+                  "code_mean": None, "code_std": None, "hist": "", "files": "", "time": time.time()})
 
     def measure(self, volts, adc_clk, stage, save=False):
         self.set_input(volts)
@@ -333,19 +371,29 @@ class Run:
         print(f"\n--- Coarse scan 0 V to VDD, {COARSE_STEP*1e3:.0f} mV steps, ADC_CLK {clk/1e6:g} MHz ---")
         self.gen.set_freq(1, clk)
         vs = np.arange(0.0, VDD + 1e-9, COARSE_STEP)
-        res = []
+        res, recent = [], []
         for i, v in enumerate(vs):
             if i % GUARD_EVERY == 0:
                 self.guard()
             r = self.measure(float(v), clk, "coarse", save=(i % SAVE_EVERY == 0))
+            recent.append(r)
+            if self.frozen(recent):
+                self.recover("coarse")
+                for vv in [x["v_set"] for x in recent[-4:]]:   # repeat the frozen points
+                    r = self.measure(float(vv), clk, "coarse")
+                recent = [r]
             res.append((r["v_in"] if r["v_in"] is not None else v, r["code_mean"]))
             if i % 25 == 0:
                 print(f"  {i+1:4d}/{len(vs)}  input {fmt(r['v_in'], 1, 'V', 4)}  code {fmt(r['code_mean'], 1, '', 1)}")
         v = np.array([a for a, _ in res])
         c = np.array([b if b is not None else np.nan for _, b in res])
-        moving = np.nonzero((c > 0.5) & (c < 254.5))[0]
-        if moving.size < 3:
-            raise ins.BenchError("the code never ran between 0 and 255 in the coarse scan; nothing to sweep finely")
+        ok = np.isfinite(c)
+        lo_c, hi_c = np.nanmedian(c[ok][:3]), np.nanmedian(c[ok][-3:])
+        if hi_c - lo_c < 3:
+            raise ins.BenchError(f"the code only went from {lo_c:.0f} to {hi_c:.0f} across 0 V to VDD; nothing to sweep finely")
+        moving = np.nonzero(ok & (c > lo_c + 0.5) & (c < hi_c - 0.5))[0]
+        print(f"  code {lo_c:.0f} at 0 V and {hi_c:.0f} at VDD" +
+              (f": codes below {lo_c:.0f} never appear" if lo_c > 0.5 else ""))
         lo = max(0.0, v[moving[0]] - WINDOW_PAD)
         hi = min(VDD, v[moving[-1]] + WINDOW_PAD)
         self.window = (float(lo), float(hi))
@@ -359,11 +407,17 @@ class Run:
         self.gen.set_freq(1, clk)
         time.sleep(0.3)
         vs = np.arange(a, b + 1e-9, self.args.fine_step)
-        t0, seen = time.time(), []
+        t0, seen, recent = time.time(), [], []
         for i, v in enumerate(vs):
             if i % GUARD_EVERY == 0:
                 self.guard()
             r = self.measure(float(v), clk, "fine", save=(i % SAVE_EVERY == 0))
+            recent.append(r)
+            if self.frozen(recent):
+                self.recover("fine")
+                for vv in [x["v_set"] for x in recent[-4:]]:   # repeat the frozen points
+                    r = self.measure(float(vv), clk, "fine")
+                recent = [r]
             seen.append(r["v_in"])
             if i == 40:
                 d = np.diff([x for x in seen if x is not None])
@@ -446,6 +500,7 @@ def main():
         ask("Check the scope: PWM traces on CH1 and CH2 (either way round), ADC_IN_CHIP on CH3, ADC_CLK on CH4,\n"
             f"about {PERIODS} switching periods across the screen. Keep every trace on screen.", run.dry)
         run.gui_setup()
+        run.clk_check()
         run.check()
         if not run.window:
             run.coarse()
