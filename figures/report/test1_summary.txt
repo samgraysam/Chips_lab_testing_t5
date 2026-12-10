@@ -1,0 +1,36 @@
+Test 1 analysis: 20261209_224543
+Proportional points merged from: 20261209_215842
+ADC_CLK 1 MHz (PI update 45.45 kHz), PWM_CLK 20 MHz (fsw 39.062 kHz)
+
+Check A, power-up (supply output 1):
+  clocks off             I =    0.53 mA   VDD (DMM) = 1.4005 V
+  ADC_CLK on             I =    0.53 mA   VDD (DMM) = 1.4005 V
+  ADC_CLK + PWM_CLK on   I =    0.53 mA   VDD (DMM) = 1.4005 V
+
+Code and error sign from the data: OFF_DATA high acts as code 255 (low as 0); error = setpoint - code
+Proportional sweep (Ki = 0):
+  Integer law: count = floor(Kp x error / 64) -1 matches 46 of 46 points to within half a count.
+    above full scale (internal count would pass 511): Kp 255 err +192 (765) -> 510.0, Kp 255 err +255 (1016) -> 510.0: the count clamps, it does not wrap.
+  Calculated duty: c = min(floor(Kp x (setpoint - code) / 64), 511), D_HI = (c -1) / 512 (0 if negative)
+  LO_PWM off time = c + 2.03 counts (range 2.01 to 2.10), so D_LO = (512 - c - 2) / 512
+  LO_PWM check: (100 % - LO duty) - HI duty = +0.590 % median (range +0.575 to +0.609 %) over 30 points
+  Dead time from the duties (both off, per period): median 151.1 ns (range 147.1 to 156.0 ns)
+  Dead time from raw edges: HI off -> LO on median 50.2 ns, LO off -> HI on median 101.4 ns (sample spacing 1.6 ns, 33 points)
+  With HI_PWM off, LO_PWM duty was: Kp 255 err +0 -> 99.60 %, Kp 255 err -127 -> 99.60 %, Kp 1 err +32 -> 99.60 %, Kp 1 err +64 -> 99.40 %, Kp 2 err +32 -> 99.40 %, Kp 1 err +0 -> 99.60 %, Kp 1 err -127 -> 99.60 %, Kp 2 err +0 -> 99.61 %, Kp 2 err -127 -> 99.60 %
+  Zero / negative error: Kp 255 err +0 -> 0.0, Kp 255 err -127 -> 0.0, Kp 1 err +0 -> 0.0, Kp 1 err -127 -> 0.0, Kp 2 err +0 -> 0.0, Kp 2 err -127 -> 0.0
+  Largest HI_PWM duty measured: 510.0 counts (99.61 %)
+
+Integral ramps (Kp = 0), duty count per PWM period vs conversions (1 conversion = 22.0 us):
+  Ki = 1: before start 0.0, final 510.0 counts, ramp 4.037 counts/conversion (= 0.03154 x Ki x error), 10-90 % in 101 conversions
+  Ki = 2: before start 0.0, final 509.7 counts, ramp 7.870 counts/conversion (= 0.03074 x Ki x error), 10-90 % in 52 conversions
+  Ki = 4: before start 0.0, final 510.0 counts, ramp 16.589 counts/conversion (= 0.03240 x Ki x error), 10-90 % in 25 conversions
+  Integral law: each PI update adds Ki x error / 32 counts (Ki 1: expected 4.0, measured 4.04), (Ki 2: expected 8.0, measured 7.87), (Ki 4: expected 16.0, measured 16.59)
+  Before PID_FRZ went low the duty was zero in every capture: the reset cleared the integrator and PID_FRZ held it.
+
+Switching frequency and dead time (positive = gap, negative = overlap):
+  PWM_CLK 1 MHz: fsw 1.953 kHz (expected 1.953, -0.000 %); HI off -> LO on 999.3 ns, LO off -> HI on 1999.9 ns (sample spacing 25.60 ns)
+  PWM_CLK 5 MHz: fsw 9.766 kHz (expected 9.766, -0.000 %); HI off -> LO on 200.6 ns, LO off -> HI on 400.4 ns (sample spacing 6.40 ns)
+  PWM_CLK 20 MHz: fsw 39.062 kHz (expected 39.062, -0.000 %); HI off -> LO on 50.3 ns, LO off -> HI on 101.4 ns (sample spacing 1.60 ns)
+  Dead time assumes HI_PWM and LO_PWM are active high (high = switch on).
+
+Figures: analysis\fig8a_duty_vs_error.png, analysis\fig8b_integral_ramp.png, analysis\fig8_digital_control.png

@@ -379,6 +379,56 @@ class Analysis:
                 best = {"code_high": ch, "sign": sg, "text": text, "score": float(score)}
         return best
 
+    def plot_resid(self, ax, letter="b"):
+        """Measured minus calculated, in counts, every point shown: Kp groups are spread
+        sideways so points that land on the same calculated duty do not hide each other."""
+        m_ = self.model
+        k = (m_.get("lo_off_minus_c_counts") or {}).get("median")
+        n = len(self.kps)
+        for i, kp in enumerate(self.kps):
+            c, mk = COLORS[i % 8], MARKERS[i % 8]
+            dx = (i - (n - 1) / 2) * 1.1
+            sel = [p for p in self.pts if p["kp"] == kp]
+            ax.plot([p["calc_duty_pct"] + dx for p in sel], [p["count"] - p["model_count"] for p in sel], mk,
+                    color=c, mec="white", mew=0.6, ms=6, zorder=3, linestyle="none")
+            if k is not None:
+                lo = [p for p in sel if p.get("duty_lo_pct") is not None and 0.05 < p["duty_lo_pct"] < 99.95]
+                ax.plot([p["calc_duty_pct"] + dx for p in lo],
+                        [(STEPS - p["duty_lo_pct"] / 100 * STEPS) - (p["c_internal"] + round(k)) for p in lo], mk,
+                        color=c, mfc="none", mew=1.0, ms=6, zorder=2, linestyle="none")
+        ax.axhline(0, color=INK, linewidth=1, linestyle="--")
+        for y in (-0.5, 0.5):
+            ax.axhline(y, color="#999999", linewidth=0.8, linestyle=":")
+        ax.set_ylim(-1.0, 1.0)
+        ax.set_xlim(-6, 106)
+        ax.text(0.99, 0.95, "dotted: ±½ count    groups offset sideways by Kp\n"
+                "filled: HI_PWM    open: LO_PWM off time vs c + " + (f"{round(k)}" if k is not None else "k"),
+                transform=ax.transAxes, ha="right", va="top", fontsize=7.5, color=INK2)
+        style(ax, f"({letter}) Measured − calculated", "Calculated duty (%)", "Counts")
+
+    def plot_vs_sp(self, ax, kps, letter, ymax=None):
+        """Duty vs setpoint for a group of Kp, each with its calculated curve, so points
+        that share a duty in (a) sit apart here."""
+        m_ = self.model
+        sp = np.arange(0, 256)
+        for kp in kps:
+            i = self.kps.index(kp)
+            c, mk = COLORS[i % 8], MARKERS[i % 8]
+            cc = np.clip(np.floor(kp * sp / 2 ** m_["shift"]), 0, STEPS - 1)
+            ax.plot(sp, 100 * np.maximum(cc + m_["offset"], 0) / STEPS, color=c, linewidth=1.2,
+                    drawstyle="steps-post", zorder=2)
+            sel = [p for p in self.pts if p["kp"] == kp and p["error"] > 0 and p["code"] == 0]
+            ax.plot([p["sp"] for p in sel], [p["duty_pct"] for p in sel], mk, color=c, mec="white", mew=0.8,
+                    ms=7, zorder=3, linestyle="none", label=f"Kp = {kp:g}")
+        ax.set_xlim(0, 262)
+        if ymax:
+            ax.set_ylim(-ymax * 0.03, ymax)
+        ax.legend(frameon=False, fontsize=8, loc="upper left")
+        ax.text(0.98, 0.03, "markers: measured\nlines: calculated", transform=ax.transAxes,
+                ha="right", va="bottom", fontsize=8, color=INK2)
+        style(ax, f"({letter}) Duty vs setpoint, code 0" + (f", Kp ≤ {max(kps):g}" if ymax else ""),
+              "Setpoint (LSB)", "HI_PWM duty (%)")
+
     def plot_calc(self, ax):
         """Measured duty vs the duty calculated from the integer law, all Kp, linear axes."""
         m_ = self.model
@@ -566,7 +616,7 @@ class Analysis:
         self.ramp_data = out
         return bool(out)
 
-    def plot_ramps(self, ax):
+    def plot_ramps(self, ax, letter="b"):
         for i, r in enumerate(sorted(self.ramp_data, key=lambda r: r["ki"] or 0)):
             c = COLORS[i % 4]
             ax.step(r["x"], r["y"], where="mid", color=c, linewidth=1.5, label=f"Ki = {r['ki']:g}")
@@ -592,7 +642,7 @@ class Analysis:
             ax.text(0.98, 0.42, f"calculated: + Ki·(SP − code) / {2**sh}\ncounts per PI update",
                     transform=ax.transAxes, ha="right", va="top", fontsize=8, color=INK2)
         ax.set_ylim(-10, STEPS + 30)
-        style(ax, "(b) Duty count after PID_FRZ goes low, Kp = 0",
+        style(ax, f"({letter}) Duty count after PID_FRZ goes low, Kp = 0",
               "Conversions since start (22 ADC_CLK cycles each)", "Duty count (of 512)")
 
     # -- fsw and dead time --
@@ -649,11 +699,30 @@ class Analysis:
             plt.close(fig)
             made.append("fig8b_integral_ramp.png")
         if have_prop and have_ramp:
-            fig, (a1, a2) = plt.subplots(1, 2, figsize=(10.4, 3.9), dpi=200)
-            self.plot_prop(a1)
-            self.plot_ramps(a2)
-            fig.tight_layout()
-            fig.savefig(self.out / "fig8_digital_control.png")
+            if self.model:
+                low = [k for k in self.kps if k <= 8]
+                high = [k for k in self.kps if k > 8]
+                fig, axs = plt.subplots(2, 2, figsize=(10.4, 8.0), dpi=200)
+                self.plot_prop(axs[0, 0])
+                if high:
+                    self.plot_vs_sp(axs[0, 1], high, "b")
+                if low:
+                    top = max(p["duty_pct"] for p in self.pts if p["kp"] in low)
+                    self.plot_vs_sp(axs[1, 0], low, "c", ymax=max(1.0, top * 1.25))
+                self.plot_ramps(axs[1, 1], "d")
+                fig.tight_layout()
+                fig.savefig(self.out / "fig8_digital_control.png")
+                fig2, ax2 = plt.subplots(figsize=(5.2, 2.6), dpi=200)
+                self.plot_resid(ax2, "e")
+                fig2.tight_layout()
+                fig2.savefig(self.out / "fig8e_residuals.png")
+                plt.close(fig2)
+            else:
+                fig, (a1, a2) = plt.subplots(1, 2, figsize=(10.4, 3.9), dpi=200)
+                self.plot_prop(a1)
+                self.plot_ramps(a2)
+                fig.tight_layout()
+                fig.savefig(self.out / "fig8_digital_control.png")
             plt.close(fig)
             made.append("fig8_digital_control.png")
         return made
