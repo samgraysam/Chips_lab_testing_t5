@@ -1,0 +1,465 @@
+r"""
+analyze_test1.py - turn a Test 1 run folder into the Figure 8 plots and numbers.
+
+Runs automatically at the end of test1_digital_control.py. To run it by hand:
+    python scripts\analyze_test1.py                      # newest run in data\test1
+    python scripts\analyze_test1.py data\test1\20261209_211530
+
+Needs numpy and matplotlib:  python -m pip install numpy matplotlib
+
+Reads (from the run folder):
+    run.json, power.csv, points.csv      written by the test script
+    prop_NN_CH1.bin/.json                raw HI_PWM per proportional point (fallback duty)
+    freq_NN_CH1/CH2.bin/.json            raw HI_PWM / LO_PWM for dead time
+    ramp_kiN_CH1.bin/.json               raw HI_PWM after PID_FRZ goes low
+Writes (into <run>\analysis\):
+    fig8_digital_control.png   (a) duty count vs error per Kp, (b) integral ramps
+    fig8a_duty_vs_error.png, fig8b_integral_ramp.png   the two panels on their own
+    prop_points.csv            every proportional point with error, count and fit residual
+    ramps.csv                  duty count per PWM period for each ramp
+    summary.txt / summary.json the numbers for the report
+and zips the whole run folder to data\test1\<run>.zip (send that file).
+"""
+
+import csv
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+try:
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except ImportError:  # pragma: no cover
+    np = plt = None
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import benchlib as bl  # noqa: E402
+
+STEPS = 512            # PWM counter steps per period
+CONV_CLKS = 22         # ADC_CLK cycles per conversion (one PI update)
+COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600"]   # validated categorical slots 1-4
+MARKERS = ["o", "s", "^", "D"]
+INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
+
+
+# ---------------------------------------------------------------- helpers
+def fnum(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_wave(prefix):
+    """prefix = path without _CHn; returns (t, v) or None."""
+    b, j = Path(str(prefix) + ".bin"), Path(str(prefix) + ".json")
+    if not (b.exists() and j.exists()):
+        return None
+    m = json.loads(j.read_text())
+    if "x_increment" not in m:
+        return None
+    raw = np.frombuffer(b.read_bytes()[: (b.stat().st_size // 2) * 2], dtype="<u2").astype(float)
+    v = (raw - m["y_reference"]) * m["y_increment"] + m["y_origin"]
+    t = (np.arange(raw.size) - m["x_reference"]) * m["x_increment"] + m["x_origin"]
+    return t, v
+
+
+def threshold(v, fallback):
+    lo, hi = np.percentile(v, [2, 98])
+    return (lo + hi) / 2 if hi - lo > 0.3 else fallback
+
+
+def duty_per_period(t, v, period, thr):
+    """Duty in windows of exactly one PWM period. Any window one period long holds
+    exactly one on-time, so the windows need no alignment and 0 % / 100 % work too."""
+    k = np.floor((t - t[0]) / period).astype(int)
+    n = k.max()                       # drop the last, partial window
+    keep = k < n
+    hi = (v[keep] > thr).astype(float)
+    cnt = np.bincount(k[keep], minlength=n)
+    frac = np.bincount(k[keep], weights=hi, minlength=n) / np.maximum(cnt, 1)
+    tc = t[0] + (np.arange(n) + 0.5) * period
+    return tc, frac, cnt
+
+
+def edges(t, v, thr):
+    """Rising and falling crossing times, linearly interpolated."""
+    s = v > thr
+    d = np.diff(s.astype(int))
+    out = {}
+    for name, idx in (("rise", np.where(d == 1)[0]), ("fall", np.where(d == -1)[0])):
+        v0, v1 = v[idx], v[idx + 1]
+        frac = np.where(v1 != v0, (thr - v0) / (v1 - v0), 0.5)
+        out[name] = t[idx] + frac * (t[idx + 1] - t[idx])
+    return out
+
+
+def nearest_gap(a, b):
+    """For each time in a, (nearest time in b) - a."""
+    if a.size == 0 or b.size == 0:
+        return np.array([])
+    j = np.clip(np.searchsorted(b, a), 1, b.size - 1)
+    left, right = b[j - 1] - a, b[j] - a
+    return np.where(np.abs(left) < np.abs(right), left, right)
+
+
+def style(ax, title, xlabel, ylabel):
+    ax.set_title(title, loc="left", fontsize=11, color=INK)
+    ax.set_xlabel(xlabel, color=INK2)
+    ax.set_ylabel(ylabel, color=INK2)
+    ax.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    for sp in ("left", "bottom"):
+        ax.spines[sp].set_color("#999999")
+    ax.tick_params(colors=INK2)
+
+
+# ---------------------------------------------------------------- analysis
+class Analysis:
+    def __init__(self, run):
+        self.run = Path(run)
+        self.out = self.run / "analysis"
+        self.out.mkdir(exist_ok=True)
+        meta = json.loads((self.run / "run.json").read_text()) if (self.run / "run.json").exists() else {}
+        st = meta.get("settings", {})
+        self.vdd = st.get("VDD", bl.VDD_NOMINAL)
+        self.adc_clk = st.get("ADC_CLK", 1e6)
+        self.pwm_clk = st.get("PWM_CLK", 20e6)
+        self.dry = meta.get("dry_run", False)
+        self.summary = {"run": self.run.name, "dry_run": self.dry,
+                        "adc_clk_hz": self.adc_clk, "pwm_clk_hz": self.pwm_clk}
+        self.lines = [f"Test 1 analysis: {self.run.name}" + ("  (DRY RUN: simulated numbers)" if self.dry else ""),
+                      f"ADC_CLK {self.adc_clk/1e6:g} MHz (PI update {self.adc_clk/CONV_CLKS/1e3:.2f} kHz), "
+                      f"PWM_CLK {self.pwm_clk/1e6:g} MHz (fsw {self.pwm_clk/STEPS/1e3:.3f} kHz)", ""]
+        rows = []
+        if (self.run / "points.csv").exists():
+            with open(self.run / "points.csv", newline="") as f:
+                rows = list(csv.DictReader(f))
+        self.rows = rows
+
+    # -- Check A --
+    def power(self):
+        p = self.run / "power.csv"
+        if not p.exists():
+            return
+        with open(p, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.lines.append("Check A, power-up (supply output 1):")
+        out = []
+        for r in rows:
+            i, vd = fnum(r.get("i_supply")), fnum(r.get("vdd_dmm"))
+            self.lines.append(f"  {r['state']:22s} I = {i*1e3:7.2f} mA   VDD (DMM) = {vd:.4f} V"
+                              if i is not None and vd is not None else f"  {r['state']}: missing reading")
+            out.append({"state": r["state"], "i_ma": None if i is None else i * 1e3, "vdd_dmm": vd})
+        self.summary["check_a"] = out
+        self.lines.append("")
+
+    # -- Figure 8a --
+    def prop(self):
+        pts = []
+        for r in self.rows:
+            if r.get("phase") != "prop":
+                continue
+            kp, sp = fnum(r.get("kp")), fnum(r.get("sp"))
+            if kp is None or sp is None:
+                continue
+            code = 255 if str(r.get("off_data")) in ("1", "1.0", "True") else 0
+            duty, src = fnum(r.get("duty_pct")), "scope"
+            if duty is None:  # no edges: 0 % or 100 %; read it from the raw record
+                w = load_wave(self.run / f"{r['files']}_CH1")
+                if w is not None:
+                    duty, src = 100 * float(np.mean(w[1] > threshold(w[1], self.vdd / 2))), "raw"
+            if duty is None:
+                continue
+            pts.append({"step": int(float(r["step"])), "kp": kp, "sp": sp, "code": code,
+                        "error": sp - code, "duty_pct": duty, "count": duty / 100 * STEPS,
+                        "duty_std": fnum(r.get("duty_std")), "src": src,
+                        "freq_hz": fnum(r.get("freq_hz"))})
+        if not pts:
+            self.lines.append("Proportional sweep: no points found.\n")
+            return None
+        kps = sorted({p["kp"] for p in pts})
+        fits = {}
+        for kp in kps:
+            sel = [p for p in pts if p["kp"] == kp and 2 < p["count"] < STEPS - 2]
+            if len(sel) >= 2 and len({p["error"] for p in sel}) >= 2:
+                a, b = np.polyfit([p["error"] for p in sel], [p["count"] for p in sel], 1)
+                res = [p["count"] - (a * p["error"] + b) for p in sel]
+                fits[kp] = {"slope_counts_per_lsb": a, "offset_counts": b, "slope_per_kp": a / kp if kp else None,
+                            "rms_residual_counts": float(np.sqrt(np.mean(np.square(res)))), "n": len(sel)}
+        for p in pts:
+            f = fits.get(p["kp"])
+            p["fit_count"] = None if not f else min(max(f["slope_counts_per_lsb"] * p["error"] + f["offset_counts"], 0), STEPS)
+            p["residual"] = None if p["fit_count"] is None else p["count"] - p["fit_count"]
+        with open(self.out / "prop_points.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=pts[0].keys())
+            w.writeheader()
+            w.writerows(pts)
+        # one law for all Kp: count = g * Kp * error + b
+        sel = [p for p in pts if 2 < p["count"] < STEPS - 2]
+        if len(sel) >= 3:
+            X = np.array([[p["kp"] * p["error"], 1.0] for p in sel])
+            g, b = np.linalg.lstsq(X, np.array([p["count"] for p in sel]), rcond=None)[0]
+            self.summary["global_law"] = {"g_counts_per_kp_lsb": float(g), "offset_counts": float(b)}
+        self.summary["prop_fits"] = {str(k): v for k, v in fits.items()}
+        self.lines.append("Proportional sweep (Ki = 0), duty count = slope x error + offset, fit on unsaturated points:")
+        for kp in kps:
+            f = fits.get(kp)
+            self.lines.append(f"  Kp = {kp:g}: " + (f"slope {f['slope_counts_per_lsb']:.4f} counts/LSB "
+                              f"(= {f['slope_per_kp']:.4f} x Kp), offset {f['offset_counts']:+.2f} counts, "
+                              f"rms residual {f['rms_residual_counts']:.2f} counts, n = {f['n']}"
+                              if f else "not enough unsaturated points to fit"))
+        if "global_law" in self.summary:
+            gl = self.summary["global_law"]
+            self.lines.append(f"  All Kp together: count = {gl['g_counts_per_kp_lsb']:.4f} x Kp x error "
+                              f"{gl['offset_counts']:+.2f}")
+        neg = [p for p in pts if p["error"] <= 0]
+        if neg:
+            self.lines.append("  Zero / negative error (code 255): " + ", ".join(
+                f"Kp {p['kp']:g} err {p['error']:+.0f} -> {p['count']:.1f}" for p in neg))
+        sat = [p for p in pts if p["count"] >= STEPS - 2]
+        if sat:
+            self.lines.append("  Saturated at 100 %: " + ", ".join(f"Kp {p['kp']:g} err {p['error']:+.0f}" for p in sat))
+        self.lines.append("")
+        self.pts, self.fits, self.kps = pts, fits, kps
+        return True
+
+    def plot_prop(self, ax):
+        e = np.linspace(-255, 255, 1021)
+        for i, kp in enumerate(self.kps):
+            c, mk = COLORS[i % 4], MARKERS[i % 4]
+            f = self.fits.get(kp)
+            if f:
+                y = np.clip(f["slope_counts_per_lsb"] * e + f["offset_counts"], 0, STEPS)
+                ax.plot(e, y, color=c, linewidth=2, zorder=2)
+            for code, face in ((0, c), (255, "white")):
+                sel = [p for p in self.pts if p["kp"] == kp and p["code"] == code]
+                if sel:
+                    ax.plot([p["error"] for p in sel], [p["count"] for p in sel], mk, color=c, mfc=face,
+                            mec=c, mew=1.5, ms=7, zorder=3, linestyle="none",
+                            label=f"Kp = {kp:g}" if code == 0 else None)
+        ax.set_xlim(-140, 265)
+        ax.set_ylim(-10, STEPS + 30)
+        ax.axhline(STEPS, color="#999999", linewidth=0.8, linestyle=":")
+        ax.text(-135, STEPS + 6, "100 % duty (512 counts)", fontsize=8, color=INK2)
+        ax.legend(frameon=False, fontsize=9, loc="upper left", bbox_to_anchor=(0, 0.95))
+        ax.text(0.02, 0.50, "filled: OFF_DATA low (code 0)\nopen: OFF_DATA high (code 255)\nlines: fit per Kp",
+                transform=ax.transAxes, ha="left", va="top", fontsize=8, color=INK2)
+        style(ax, "(a) Duty count vs error, Ki = 0", "Error = setpoint − code (LSB)", "Duty count (of 512)")
+
+    # -- Figure 8b --
+    def ramps(self):
+        period = STEPS / self.pwm_clk
+        conv = CONV_CLKS / self.adc_clk
+        out, rows = [], []
+        for prefix in sorted(self.run.glob("ramp_ki*_CH1.bin")):
+            tag = prefix.name[: -len("_CH1.bin")]
+            s = self.run / f"{tag}_settings.json"
+            st = json.loads(s.read_text()) if s.exists() else {}
+            w = load_wave(self.run / f"{tag}_CH1")
+            if w is None:
+                continue
+            t, v = w
+            spp = period / (t[1] - t[0])
+            if t[-1] - t[0] < 3 * period:
+                self.lines.append(f"  {tag}: record is shorter than 3 PWM periods, skipped")
+                continue
+            tc, frac, _ = duty_per_period(t, v, period, threshold(v, self.vdd / 2))
+            cnt = frac * STEPS
+            n_conv = tc / conv
+            ki = fnum(st.get("ki")) or fnum(tag.replace("ramp_ki", ""))
+            pre = cnt[tc < 0]
+            post = tc >= 0
+            r = {"tag": tag, "ki": ki, "sp": st.get("sp"), "samples_per_period": float(spp),
+                 "count_before_start": float(np.median(pre)) if pre.size else None,
+                 "count_final": float(np.median(cnt[-max(5, cnt.size // 20):]))}
+            lo_c = r["count_before_start"] if r["count_before_start"] is not None else (
+                float(np.min(cnt[post])) if post.any() else 0.0)
+            hi_c = r["count_final"]
+            span = hi_c - lo_c
+            m = post & (cnt > lo_c + 0.1 * span) & (cnt < lo_c + 0.9 * span)
+            if span > 4 and m.sum() >= 5:
+                a, b = np.polyfit(n_conv[m], cnt[m], 1)
+                r.update({"slope_counts_per_conv": float(a),
+                          "rise_10_90_conv": float(0.8 * span / a) if a else None})
+                err = (fnum(st.get("sp")) or 0) - 0
+                if ki and err:
+                    r["slope_per_ki_per_error"] = float(a / (ki * err))
+                r["fit"] = (float(a), float(b), float(n_conv[m][0]), float(n_conv[m][-1]))
+                done = post & (cnt >= lo_c + 0.98 * span)
+                r["x_end"] = float(n_conv[done][0]) if done.any() else float(n_conv[-1])
+            r["x"], r["y"] = n_conv, cnt
+            out.append(r)
+            rows += [{"tag": tag, "ki": ki, "t_s": float(a_), "conversion": float(b_), "count": float(c_)}
+                     for a_, b_, c_ in zip(tc, n_conv, cnt)]
+        if rows:
+            with open(self.out / "ramps.csv", "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=rows[0].keys())
+                w.writeheader()
+                w.writerows(rows)
+        self.lines.append(f"Integral ramps (Kp = 0), duty count per PWM period vs conversions "
+                          f"(1 conversion = {conv*1e6:.1f} us):")
+        if not out:
+            self.lines.append("  no ramp captures found")
+        for r in out:
+            txt = f"  Ki = {r['ki']:g}: "
+            if r.get("count_before_start") is not None:
+                txt += f"before start {r['count_before_start']:.1f}, "
+            txt += f"final {r['count_final']:.1f} counts"
+            if "slope_counts_per_conv" in r:
+                txt += (f", ramp {r['slope_counts_per_conv']:.3f} counts/conversion"
+                        + (f" (= {r['slope_per_ki_per_error']:.5f} x Ki x error)" if "slope_per_ki_per_error" in r else "")
+                        + (f", 10-90 % in {r['rise_10_90_conv']:.0f} conversions" if r.get("rise_10_90_conv") else ""))
+            else:
+                txt += ", no ramp found (flat record: check the capture, or PID_FRZ did not start it)"
+            if r["samples_per_period"] < 100:
+                txt += f"  [only {r['samples_per_period']:.0f} samples per period: duty resolution is coarse]"
+            self.lines.append(txt)
+        if out and all(r.get("count_before_start") is not None for r in out):
+            moved = [r for r in out if r.get("count_before_start", 0) > 3]
+            self.lines.append("  Before PID_FRZ went low the duty was "
+                              + ("not zero for " + ", ".join(f"Ki {r['ki']:g}" for r in moved)
+                                 + ": the integrator may not have been cleared." if moved else
+                                 "zero in every capture: the reset cleared the integrator and PID_FRZ held it."))
+        self.lines.append("")
+        self.summary["ramps"] = [{k: v for k, v in r.items() if k not in ("x", "y", "fit", "x_end")} for r in out]
+        self.ramp_data = out
+        return bool(out)
+
+    def plot_ramps(self, ax):
+        for i, r in enumerate(sorted(self.ramp_data, key=lambda r: r["ki"] or 0)):
+            c = COLORS[i % 4]
+            ax.step(r["x"], r["y"], where="mid", color=c, linewidth=1.5, label=f"Ki = {r['ki']:g}")
+            if "fit" in r:
+                a, b, x0, x1 = r["fit"]
+                xx = np.array([x0, x1])
+                ax.plot(xx, a * xx + b, color=INK, linewidth=1, linestyle="--")
+        ends = [r["x_end"] for r in self.ramp_data if r.get("x_end")]
+        if ends:  # zoom on the ramps
+            xe = max(ends)
+            ax.set_xlim(-0.25 * xe, 1.4 * xe)
+        ax.axvline(0, color="#999999", linewidth=0.8, linestyle=":")
+        ax.text(0, 1.0, " PID_FRZ low", transform=ax.get_xaxis_transform(), fontsize=8, color=INK2, va="top")
+        ax.legend(frameon=False, fontsize=9, loc="lower right")
+        ax.set_ylim(-10, STEPS + 30)
+        style(ax, "(b) Duty count after PID_FRZ goes low, Kp = 0",
+              "Conversions since start (22 ADC_CLK cycles each)", "Duty count (of 512)")
+
+    # -- fsw and dead time --
+    def freq(self):
+        res = []
+        for r in self.rows:
+            if r.get("phase") != "freq":
+                continue
+            pclk, f = fnum(r.get("pwm_clk")), fnum(r.get("freq_hz"))
+            d = {"pwm_clk_hz": pclk, "fsw_hz": f, "fsw_expected_hz": pclk / STEPS if pclk else None}
+            if f and pclk:
+                d["fsw_error_pct"] = 100 * (f / (pclk / STEPS) - 1)
+            w1 = load_wave(self.run / f"{r['files']}_CH1")
+            w2 = load_wave(self.run / f"{r['files']}_CH2")
+            if w1 is not None and w2 is not None:
+                e1 = edges(*w1, threshold(w1[1], self.vdd / 2))
+                e2 = edges(*w2, threshold(w2[1], self.vdd / 2))
+                g1 = nearest_gap(e1["fall"], e2["rise"])   # HI_PWM falls -> LO_PWM rises
+                g2 = nearest_gap(e2["fall"], e1["rise"])   # LO_PWM falls -> HI_PWM rises
+                d["dead_hi_off_to_lo_on_ns"] = float(np.median(g1) * 1e9) if g1.size else None
+                d["dead_lo_off_to_hi_on_ns"] = float(np.median(g2) * 1e9) if g2.size else None
+                d["time_resolution_ns"] = float((w1[0][1] - w1[0][0]) * 1e9)
+            res.append(d)
+        self.summary["freq_deadtime"] = res
+        if res:
+            self.lines.append("Switching frequency and dead time (positive = gap, negative = overlap):")
+            for d in res:
+                txt = f"  PWM_CLK {d['pwm_clk_hz']/1e6:g} MHz: fsw "
+                txt += (f"{d['fsw_hz']/1e3:.3f} kHz (expected {d['fsw_expected_hz']/1e3:.3f}, "
+                        f"{d['fsw_error_pct']:+.3f} %)" if d.get("fsw_hz") else "not measured")
+                if d.get("dead_hi_off_to_lo_on_ns") is not None:
+                    txt += (f"; HI off -> LO on {d['dead_hi_off_to_lo_on_ns']:.1f} ns, "
+                            f"LO off -> HI on {d['dead_lo_off_to_hi_on_ns']:.1f} ns "
+                            f"(sample spacing {d['time_resolution_ns']:.2f} ns)")
+                self.lines.append(txt)
+            self.lines.append("  Dead time assumes HI_PWM and LO_PWM are active high (high = switch on).")
+            self.lines.append("")
+
+    # -- figures and outputs --
+    def figures(self, have_prop, have_ramp):
+        made = []
+        if have_prop:
+            fig, ax = plt.subplots(figsize=(5.2, 3.8), dpi=200)
+            self.plot_prop(ax)
+            fig.tight_layout()
+            fig.savefig(self.out / "fig8a_duty_vs_error.png")
+            plt.close(fig)
+            made.append("fig8a_duty_vs_error.png")
+        if have_ramp:
+            fig, ax = plt.subplots(figsize=(5.2, 3.8), dpi=200)
+            self.plot_ramps(ax)
+            fig.tight_layout()
+            fig.savefig(self.out / "fig8b_integral_ramp.png")
+            plt.close(fig)
+            made.append("fig8b_integral_ramp.png")
+        if have_prop and have_ramp:
+            fig, (a1, a2) = plt.subplots(1, 2, figsize=(10.4, 3.9), dpi=200)
+            self.plot_prop(a1)
+            self.plot_ramps(a2)
+            fig.tight_layout()
+            fig.savefig(self.out / "fig8_digital_control.png")
+            plt.close(fig)
+            made.append("fig8_digital_control.png")
+        return made
+
+    def go(self):
+        self.power()
+        have_prop = bool(self.prop())
+        have_ramp = self.ramps()
+        self.freq()
+        made = self.figures(have_prop, have_ramp)
+        self.lines.append("Figures: " + (", ".join(f"analysis\\{m}" for m in made) if made else "none"))
+        txt = "\n".join(self.lines)
+        (self.out / "summary.txt").write_text(txt, encoding="utf-8")
+        (self.out / "summary.json").write_text(json.dumps(self.summary, indent=1, default=float))
+        print("\n" + txt)
+        return txt
+
+
+def zip_run(run):
+    run = Path(run)
+    z = run.parent / f"{run.name}.zip"
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(run.rglob("*")):
+            if p.is_file():
+                zf.write(p, Path(run.name) / p.relative_to(run))
+    return z
+
+
+def analyze(run):
+    if np is None:
+        print("\nAnalysis skipped: numpy and matplotlib are not installed.\n"
+              "  Install them:  python -m pip install numpy matplotlib\n"
+              f"  Then run:      python scripts\\analyze_test1.py \"{run}\"")
+        return None
+    Analysis(run).go()
+    z = zip_run(run)
+    print(f"\nSend this file: {z}")
+    return z
+
+
+def main():
+    if len(sys.argv) > 1:
+        run = Path(sys.argv[1])
+    else:
+        runs = sorted(p for p in (bl.DATA_DIR / "test1").glob("*") if p.is_dir() and not p.name.endswith("_dry"))
+        runs = runs or sorted(p for p in (bl.DATA_DIR / "test1").glob("*") if p.is_dir())
+        if not runs:
+            sys.exit("No runs in data\\test1 yet.")
+        run = runs[-1]
+    analyze(run)
+
+
+if __name__ == "__main__":
+    main()

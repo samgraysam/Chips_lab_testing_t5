@@ -15,7 +15,7 @@ git commit -m "bench survey"
 git push
 ```
 
-Requires Python 3.8+, `pip install pyvisa`, and Keysight IO Libraries.
+Requires Python 3.8+, `pip install pyvisa numpy matplotlib`, and Keysight IO Libraries.
 
 The chip (Kp, Ki, setpoint, OFF_EN, resets) is controlled by hand from the
 PYNQ GUI on a separate laptop. These scripts only drive the instruments. When a
@@ -30,6 +30,7 @@ GUI, and continues when you press Enter.
 | `scripts/check_instruments.py` | Checks the four known instruments answer | No |
 | `scripts/bench_survey.py` | Identifies every instrument, reads its settings and readings (supply outputs, e-load, scope channels and WaveGen, DMM, any generator) and lists what the test plan still needs | No |
 | `scripts/test1_digital_control.py` | Test 1 (with the power-up check): PI and DPWM transfer, switching frequency, dead time, integral ramps. Pauses for GUI settings | Yes: VDD, clocks, scope setup |
+| `scripts/analyze_test1.py` | Figure 8 plots and summary numbers from a Test 1 run folder; zips the run. Runs automatically at the end of Test 1 | No |
 | `scripts/instruments.py` | Drivers for the supply, generator, scope, DMM and e-load, plus a simulator for `--dry-run` | - |
 | `scripts/benchlib.py` | Shared helpers: safe queries, instrument roles, `config/bench.json`, chip constants | - |
 

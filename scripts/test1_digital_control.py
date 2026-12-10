@@ -42,6 +42,9 @@ Usage (from the repo folder):
     python scripts\test1_digital_control.py --phase integral --start-step 2
 
 Data: data\test1\<date_time>\  (points.csv, power.csv, raw waveforms, PNGs, run.json)
+At the end the data is processed (scripts\analyze_test1.py): figures and
+summary.txt go in <run>\analysis\, and the whole run is zipped to
+data\test1\<date_time>.zip, which is the file to send back.
 At the prompts: Enter = settings done as shown; type e.g. "kp=2 sp=100" if you
 used different values; "s" skips the step; "q" stops safely.
 """
@@ -387,6 +390,7 @@ def main():
     ap.add_argument("--phase", choices=["all", "power", "prop", "freq", "integral"], default="all")
     ap.add_argument("--offdata-ch", type=int, default=2, choices=[0, 2, 3, 4],
                     help="supply output driving OFF_DATA (JP7 removed); 0 = GUI drives it (code 0 only)")
+    ap.add_argument("--no-analyze", action="store_true", help="skip the figures at the end")
     ap.add_argument("--start-step", type=int, default=1, help="resume a phase at this step")
     ap.add_argument("--n-cycles", type=int, default=100, help="cycles averaged per duty point")
     ap.add_argument("--start-signal", default="PID_FRZ", help="label of the CH3 start signal")
@@ -421,6 +425,13 @@ def main():
     finally:
         run.shutdown(power_off)
         print(f"Data in {run.out}")
+    if not args.no_analyze and (run.out / "points.csv").exists():
+        print("\nProcessing the data (figures and numbers)...")
+        try:
+            import analyze_test1
+            analyze_test1.analyze(run.out)
+        except Exception as e:  # noqa: BLE001 - the data is already saved
+            print(f"Analysis failed ({e}). The data is safe; run: python scripts\\analyze_test1.py \"{run.out}\"")
 
 
 if __name__ == "__main__":
