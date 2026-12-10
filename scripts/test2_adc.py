@@ -242,13 +242,20 @@ class Run:
         self.set_input(volts)
         time.sleep(SETTLE_S)
         vin = self.dmm.read()
-        self.sc.digitize([1, 2])
-        d2, m2 = self.sc.fetch(2)
-        d1, m1 = self.sc.fetch(1)
-        v2, dt = to_volts(d2, m2)
-        v1, _ = to_volts(d1, m1)
-        off, spp = counts_per_period(v2, dt, high=False)
-        on, _ = counts_per_period(v1, dt, high=True)
+        offs, ons = [], []
+        for _ in range(20):   # the scope may return fewer periods than the screen shows: capture again
+            self.sc.digitize([1, 2])
+            d2, m2 = self.sc.fetch(2)
+            d1, m1 = self.sc.fetch(1)
+            v2, dt = to_volts(d2, m2)
+            v1, _ = to_volts(d1, m1)
+            o2, spp = counts_per_period(v2, dt, high=False)
+            o1, _ = counts_per_period(v1, dt, high=True)
+            offs.append(o2)
+            ons.append(o1)
+            if sum(len(x) for x in offs) >= PERIODS:
+                break
+        off, on = np.concatenate(offs), np.concatenate(ons)
         codes = np.clip(np.rint(255 - (off - 2)), 0, 255).astype(int)
         codes_hi = 255 - (np.rint(on) + 1)
         hist = np.bincount(codes, minlength=256) if codes.size else np.zeros(256, int)
@@ -259,7 +266,9 @@ class Run:
             self.sc.save_waveforms([1, 2], str(self.out / tag), fetched={1: (d1, m1), 2: (d2, m2)})
             self.sc.screenshot(self.out / f"{tag}.png")
         valid_hi = on > 0.5   # HI_PWM is off for codes 254 and 255
+        vsup, isup = self.sup.read(ADC_CH) if sweep == "check" or self.n % GUARD_EVERY == 0 else (None, None)
         row = {"sweep": sweep, "n": self.n, "adc_clk": adc_clk, "v_set": volts, "v_in": vin,
+               "v_supply2": vsup, "i_supply2": isup,
                "periods": int(codes.size), "samples_per_count": spp / 512,
                "code_mean": float(codes.mean()) if codes.size else None,
                "code_std": float(codes.std()) if codes.size else None,
@@ -280,8 +289,14 @@ class Run:
         for volts, want in ((0.0, 0), (VDD, 255)):
             r = self.measure(volts, self.args.clocks[0], save=True, sweep="check")
             cm = r["code_mean"]
-            print(f"  input {fmt(r['v_in'], 1, 'V', 4)}: code {fmt(cm, 1, '', 2)} (expected {want}), "
-                  f"{r['periods']} periods, {r['samples_per_count']:.1f} samples per count")
+            print(f"  set {volts:.3f} V | supply output 2 reads {fmt(r['v_supply2'], 1, 'V', 4)}, "
+                  f"{fmt(r['i_supply2'], 1e3, 'mA', 2)} | DMM {fmt(r['v_in'], 1, 'V', 4)} | code {fmt(cm, 1, '', 2)} "
+                  f"(expected {want}) | {r['periods']} periods, {r['samples_per_count']:.1f} samples per count")
+            if r["v_in"] is not None and abs(r["v_in"] - volts) > 0.02:
+                print("  WARNING: the DMM does not read what was set. If supply output 2 reads the set voltage,\n"
+                      "  the wire or the DMM is not on ADC_IN_CHIP. If it reads low with current near the limit,\n"
+                      "  something on the board is holding the node (buffer output or a short): stop and check.")
+                ok = False
             if cm is None or abs(cm - want) > 8:
                 ok = False
             if r["samples_per_count"] < 4:
