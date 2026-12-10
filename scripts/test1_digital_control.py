@@ -59,8 +59,8 @@ import instruments as ins  # noqa: E402
 
 # ---------------- settings ----------------
 VDD = 1.40
-I_LIMIT = 0.100        # A, supply output 1
-I_ABORT = 0.090        # A, stop if exceeded
+I_LIMIT = 0.400        # A, supply output 1 (VDD)
+I_ABORT = 0.380        # A, stop if exceeded
 OVP = 1.60             # V
 ADC_CLK = 1e6          # Hz  -> PI update 45.5 kHz
 PWM_CLK = 20e6         # Hz  -> fsw 39.06 kHz
@@ -72,7 +72,7 @@ EXTRA = [  # OFF_DATA high (code 255): zero error and negative error at each Kp
     {"kp": kp, "ki": 0, "sp": sp, "od": 1} for kp in KPS for sp in (255, 128)
 ]
 OD_LOW, OD_HIGH = 0.0, VDD   # V on OFF_DATA for code 0 / code 255
-OD_ILIM = 0.005              # A, current limit on the OFF_DATA output
+OD_ILIM = 0.100              # A, current limit on the OFF_DATA output
 OD_I_ABORT = 0.001           # A, a CMOS input draws ~0; more means JP7 still fitted or a short
 FREQ_POINT = {"kp": 4, "ki": 0, "sp": 128, "od": 0}
 PWM_CLKS = [1e6, 5e6, 20e6]
