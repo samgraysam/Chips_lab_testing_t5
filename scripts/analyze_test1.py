@@ -40,8 +40,9 @@ import benchlib as bl  # noqa: E402
 
 STEPS = 512            # PWM counter steps per period
 CONV_CLKS = 22         # ADC_CLK cycles per conversion (one PI update)
-COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600"]   # validated categorical slots 1-4
-MARKERS = ["o", "s", "^", "D"]
+COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600",   # validated categorical slots 1-8
+          "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+MARKERS = ["o", "s", "^", "D", "v", "P", "X", "h"]     # second encoding, so colour is never alone
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 
 
@@ -121,8 +122,9 @@ def style(ax, title, xlabel, ylabel):
 
 # ---------------------------------------------------------------- analysis
 class Analysis:
-    def __init__(self, run):
+    def __init__(self, run, earlier=()):
         self.run = Path(run)
+        self.earlier = [Path(e) for e in earlier]
         self.out = self.run / "analysis"
         self.out.mkdir(exist_ok=True)
         meta = json.loads((self.run / "run.json").read_text()) if (self.run / "run.json").exists() else {}
@@ -140,6 +142,17 @@ class Analysis:
         if (self.run / "points.csv").exists():
             with open(self.run / "points.csv", newline="") as f:
                 rows = list(csv.DictReader(f))
+        for r in rows:
+            r["_dir"] = self.run
+        for e in self.earlier:  # proportional points from earlier runs are merged in
+            if (e / "points.csv").exists():
+                with open(e / "points.csv", newline="") as f:
+                    for r in csv.DictReader(f):
+                        if r.get("phase") == "prop":
+                            r["_dir"], r["step"] = e, f"{e.name}:{r['step']}"
+                            rows.append(r)
+        if self.earlier:
+            self.lines.insert(1, "Proportional points merged from: " + ", ".join(e.name for e in self.earlier))
         self.rows = rows
 
     # -- Check A --
@@ -171,18 +184,19 @@ class Analysis:
             od = 1 if str(r.get("off_data")) in ("1", "1.0", "True") else 0
             duty, src = fnum(r.get("duty_pct")), "scope"
             if duty is None:  # no edges: 0 % or 100 %; read it from the raw record
-                w = load_wave(self.run / f"{r['files']}_CH1")
+                w = load_wave(Path(r["_dir"]) / f"{r['files']}_CH1")
                 if w is not None:
                     duty, src = 100 * float(np.mean(w[1] > threshold(w[1], self.vdd / 2))), "raw"
             if duty is None:
                 continue
-            pts.append({"step": int(float(r["step"])), "kp": kp, "sp": sp, "off_data": od,
+            pts.append({"step": r["step"], "kp": kp, "sp": sp, "off_data": od,
                         "duty_pct": duty, "count": duty / 100 * STEPS,
                         "duty_std": fnum(r.get("duty_std")), "src": src,
                         "freq_hz": fnum(r.get("freq_hz"))})
         if not pts:
             self.lines.append("Proportional sweep: no points found.\n")
             return None
+        self.main_od = 1 if sum(p["off_data"] for p in pts) > len(pts) / 2 else 0
         self.mapping = self.pick_mapping(pts)
         ch, sg = self.mapping["code_high"], self.mapping["sign"]
         for p in pts:
@@ -201,8 +215,24 @@ class Analysis:
             f = fits.get(p["kp"])
             p["fit_count"] = None if not f else min(max(f["slope_counts_per_lsb"] * p["error"] + f["offset_counts"], 0), STEPS)
             p["residual"] = None if p["fit_count"] is None else p["count"] - p["fit_count"]
+        # integer law: count = max(floor(Kp * error / 2^n) + offset, 0)
+        best = None
+        for n_ in range(0, 9):
+            for off in (0, -1, -2):
+                pred = [max(np.floor(p["kp"] * p["error"] / 2 ** n_) + off, 0) for p in pts]
+                ok = sum(abs(p["count"] - q) < 0.5 for p, q in zip(pts, pred))
+                if best is None or ok > best["matches"]:
+                    best = {"shift": n_, "offset": off, "matches": ok, "n": len(pts)}
+        self.model = best if best and best["matches"] >= 0.7 * len(pts) else None
+        if self.model:
+            m_ = self.model
+            for p in pts:
+                p["model_count"] = float(max(np.floor(p["kp"] * p["error"] / 2 ** m_["shift"]) + m_["offset"], 0))
+            m_["misses"] = [{"step": p["step"], "kp": p["kp"], "error": p["error"], "model": p["model_count"],
+                             "measured": round(p["count"], 2)} for p in pts if abs(p["count"] - p["model_count"]) >= 0.5]
+            self.summary["integer_law"] = m_
         with open(self.out / "prop_points.csv", "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=pts[0].keys())
+            w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for p in pts for k in p)))
             w.writeheader()
             w.writerows(pts)
         # one law for all Kp: count = g * Kp * error + b
@@ -225,6 +255,14 @@ class Analysis:
             gl = self.summary["global_law"]
             self.lines.append(f"  All Kp together: count = {gl['g_counts_per_kp_lsb']:.4f} x Kp x error "
                               f"{gl['offset_counts']:+.2f}")
+        if self.model:
+            m_ = self.model
+            off = f" {m_['offset']:+d}" if m_["offset"] else ""
+            self.lines.append(f"  Integer law: count = floor(Kp x error / {2**m_['shift']}){off} matches "
+                              f"{m_['matches']} of {m_['n']} points to within half a count.")
+            for mm in m_["misses"]:
+                self.lines.append(f"    miss: step {mm['step']}, Kp {mm['kp']:g}, error {mm['error']:+.0f}: "
+                                  f"law {mm['model']:.0f}, measured {mm['measured']:.2f}")
         neg = [p for p in pts if p["error"] <= 0]
         if neg:
             self.lines.append("  Zero / negative error: " + ", ".join(
@@ -266,15 +304,51 @@ class Analysis:
                 best = {"code_high": ch, "sign": sg, "text": text, "score": float(score)}
         return best
 
+    def plot_law(self, ax):
+        """All Kp on one log-log axis: duty count vs Kp x error, with the integer law."""
+        m_ = self.model
+        x = np.unique(np.round(np.logspace(np.log10(16), np.log10(70000), 4000)))
+        y = np.floor(x / 2 ** m_["shift"]) + m_["offset"]
+        keep = (y >= 1) & (y <= STEPS - 1)   # the law is only drawn inside the measurable range
+        law = f"floor(Kp·error / {2**m_['shift']})" + (f" {m_['offset']:+d}" if m_["offset"] else "")
+        ax.plot(x[keep], y[keep], color=INK, linewidth=1.2, drawstyle="steps-post", zorder=2, label=law)
+        for i, kp in enumerate(self.kps):
+            sel = [p for p in self.pts if p["kp"] == kp and p["error"] > 0 and p["count"] >= 0.5]
+            if sel:
+                ax.plot([p["kp"] * p["error"] for p in sel], [p["count"] for p in sel], MARKERS[i % 8],
+                        color=COLORS[i % 8], mec="white", mew=0.8, ms=7, zorder=3, linestyle="none",
+                        label=f"Kp = {kp:g}")
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(40, 70000)
+        ax.set_ylim(0.7, 900)
+        ax.axhline(STEPS, color="#999999", linewidth=0.8, linestyle=":")
+        ax.text(45, STEPS * 1.08, "100 % (512)", fontsize=8, color=INK2)
+        ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(0, 0.93))
+        nz = [p for p in self.pts if p["count"] < 0.5]
+        if nz:
+            ax.text(0.99, 0.02, f"not on log axes: {len(nz)} points at 0 counts\n"
+                    f"({sum(p['error'] <= 0 for p in nz)} with error ≤ 0, "
+                    f"{sum(p['error'] > 0 for p in nz)} where the law gives 0)",
+                    transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
+        xl = "Kp × (code − setpoint)" if self.mapping["sign"] < 0 else "Kp × (setpoint − code)"
+        style(ax, "(a) Duty count vs Kp × error, Ki = 0", xl, "Duty count (of 512)")
+
     def plot_prop(self, ax):
+        if self.model:
+            return self.plot_law(ax)
         e = np.linspace(-255, 255, 1021)
         for i, kp in enumerate(self.kps):
-            c, mk = COLORS[i % 4], MARKERS[i % 4]
+            c, mk = COLORS[i % 8], MARKERS[i % 8]
             f = self.fits.get(kp)
-            if f:
+            if self.model:
+                m_ = self.model
+                y = np.clip(np.floor(kp * e / 2 ** m_["shift"]) + m_["offset"], 0, STEPS)
+                ax.plot(e, y, color=c, linewidth=1.5, zorder=2, drawstyle="steps-post")
+            elif f:
                 y = np.clip(f["slope_counts_per_lsb"] * e + f["offset_counts"], 0, STEPS)
                 ax.plot(e, y, color=c, linewidth=2, zorder=2)
-            for od, face in ((1, c), (0, "white")):
+            for od, face in ((self.main_od, c), (1 - self.main_od, "white")):
                 sel = [p for p in self.pts if p["kp"] == kp and p["off_data"] == od]
                 if sel:
                     ax.plot([p["error"] for p in sel], [p["count"] for p in sel], mk, color=c, mfc=face,
@@ -290,7 +364,13 @@ class Analysis:
         for hh, lab in zip(h, l):                          # one legend entry per Kp, filled marker first
             keep.setdefault(lab, hh)
         ax.legend(keep.values(), keep.keys(), frameon=False, fontsize=9, loc="upper left", bbox_to_anchor=(0, 0.95))
-        ax.text(0.02, 0.50, "filled: OFF_DATA high\nopen: OFF_DATA low\nlines: fit per Kp",
+        if self.model:
+            m_ = self.model
+            law = f"lines: floor(Kp·error/{2**m_['shift']})" + (f" {m_['offset']:+d}" if m_["offset"] else "")
+        else:
+            law = "lines: fit per Kp"
+        ax.text(0.02, 0.50, f"filled: OFF_DATA {'low' if self.main_od == 0 else 'high'}\n"
+                f"open: OFF_DATA {'high' if self.main_od == 0 else 'low'}\n{law}",
                 transform=ax.transAxes, ha="left", va="top", fontsize=8, color=INK2)
         xl = "Error = code − setpoint (LSB)" if self.mapping["sign"] < 0 else "Error = setpoint − code (LSB)"
         style(ax, "(a) Duty count vs error, Ki = 0", xl, "Duty count (of 512)")
@@ -483,28 +563,29 @@ def zip_run(run):
     return z
 
 
-def analyze(run):
+def analyze(run, earlier=()):
     if np is None:
         print("\nAnalysis skipped: numpy and matplotlib are not installed.\n"
               "  Install them:  python -m pip install numpy matplotlib\n"
               f"  Then run:      python scripts\\analyze_test1.py \"{run}\"")
         return None
-    Analysis(run).go()
+    Analysis(run, earlier).go()
     z = zip_run(run)
     print(f"\nSend this file: {z}")
     return z
 
 
 def main():
+    """analyze_test1.py [RUN [EARLIER_RUN ...]]: earlier runs add their proportional points."""
     if len(sys.argv) > 1:
-        run = Path(sys.argv[1])
+        run, earlier = Path(sys.argv[1]), sys.argv[2:]
     else:
         runs = sorted(p for p in (bl.DATA_DIR / "test1").glob("*") if p.is_dir() and not p.name.endswith("_dry"))
         runs = runs or sorted(p for p in (bl.DATA_DIR / "test1").glob("*") if p.is_dir())
         if not runs:
             sys.exit("No runs in data\\test1 yet.")
-        run = runs[-1]
-    analyze(run)
+        run, earlier = runs[-1], []
+    analyze(run, earlier)
 
 
 if __name__ == "__main__":

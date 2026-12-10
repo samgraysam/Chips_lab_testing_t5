@@ -14,9 +14,8 @@ Chip GUI v3.5 on the laptop (Board over USB):
     constant level on OFF_DATA gives an all-0 or all-1 code; in between is
     not a valid logic level and is never used. v3.5 can only hold OFF_DATA
     low, so this script drives it from a supply output (--offdata-ch,
-    default 2). On the bench, high duty only appeared with OFF_DATA at
-    1.4 V, so the main sweep uses 1.4 V (--main-od high) and a few points
-    use 0 V; the analysis works out the code and error sign from the data. ARST follows PYNQ switch SW0 (down = reset) and
+    default 2). Measured: OFF_DATA low = code 0 (error = setpoint), high =
+    code 255. The main sweep uses low; two points use high. ARST follows PYNQ switch SW0 (down = reset) and
     reloads the chip's default Kp/Ki/setpoint, so SW0 is only used BEFORE
     programming, never after. Reset loads Kp 18 / Ki 2, so each new setting
     is: PID_FRZ HIGH, SW0 down/up, program, PID_FRZ LOW. PID_FRZ stops both the
@@ -73,21 +72,21 @@ ADC_CLK = 1e6          # Hz  -> PI update 45.5 kHz
 PWM_CLK = 20e6         # Hz  -> fsw 39.06 kHz
 VDD_CH = 1
 
-# The main sweep runs with OFF_DATA at the level that gives a large positive error
-# (bench experience: high duty only with OFF_DATA = 1.4 V), set by --main-od.
-# A few points at the other level show zero / negative error. The analysis works out
-# from the data which code each level acts as and the sign of the error.
-KPS = [2, 8, 32, 128]          # wide, because the gain scaling (any bit shift) is unknown
+# Run 20261209_215842 measured Kp = 1, 2, 4, 8 with OFF_DATA low: OFF_DATA low acts as
+# code 0, error = setpoint - code, and duty count = floor(Kp x error / 64) - 1 at every
+# point. Kp 8 only reaches 30 counts (6 %), so this run covers the upper range, and
+# Kp 255 checks what happens past 511 counts (clamp or wrap).
+KPS = [16, 64, 128, 255]
 SETPOINTS = [32, 64, 128, 192, 255]
-OTHER_POINTS = [(8, 255), (8, 128), (128, 255), (128, 128)]   # (Kp, setpoint) at the other level
+OTHER_POINTS = [(255, 255), (255, 128)]   # OFF_DATA high: zero and -127 error at the largest Kp
 OD_LOW, OD_HIGH = 0.0, VDD   # V on OFF_DATA, low / high level
 OD_ILIM = 0.100              # A, current limit on the OFF_DATA output
 OD_I_ABORT = 0.001           # A, a CMOS input draws ~0; more means JP7 still fitted or a short
-FREQ_POINT = {"kp": 8, "ki": 0, "sp": 128}
+FREQ_POINT = {"kp": 64, "ki": 0, "sp": 128}   # 127 counts, about 25 % duty
 PWM_CLKS = [1e6, 5e6, 20e6]
 KIS = [1, 2, 4]
 RAMP_SP = 128
-RAMP_TDIV = 10e-3      # s/div for the ramp capture (100 ms window); can change at the prompt
+RAMP_TDIV = 1e-3       # s/div for the ramp capture (10 ms window); can change at the prompt
 CYCLES_ON_SCREEN = 20  # PWM periods across the 10 divisions in the duty view
 # Vertical layout: 1 V/div, each 0-1.4 V trace in its own band (top to bottom CH1..CH4).
 # offset = voltage at screen centre, so a trace's 0 V sits at -offset/scale divisions.
@@ -414,8 +413,11 @@ def main():
     ap.add_argument("--phase", choices=["all", "power", "prop", "freq", "integral"], default="all")
     ap.add_argument("--offdata-ch", type=int, default=2, choices=[0, 2, 3, 4],
                     help="supply output driving OFF_DATA (JP7 removed); 0 = GUI holds it low (JP7 fitted)")
-    ap.add_argument("--main-od", choices=["high", "low"], default="high",
-                    help="OFF_DATA level for the main sweep, freq check and ramps (default high = 1.4 V)")
+    ap.add_argument("--main-od", choices=["high", "low"], default="low",
+                    help="OFF_DATA level for the main sweep, freq check and ramps (default low = code 0)")
+    ap.add_argument("--merge", nargs="*", default=["20261209_215842"],
+                    help="earlier run folders in data\\test1 whose proportional points are added to the plots "
+                         "(default: the Kp 1-8 run, if it is there)")
     ap.add_argument("--no-analyze", action="store_true", help="skip the figures at the end")
     ap.add_argument("--start-step", type=int, default=1, help="resume a phase at this step")
     ap.add_argument("--n-cycles", type=int, default=100, help="cycles averaged per duty point")
@@ -450,7 +452,8 @@ def main():
         print("\nProcessing the data (figures and numbers)...")
         try:
             import analyze_test1
-            analyze_test1.analyze(run.out)
+            earlier = [bl.DATA_DIR / "test1" / m for m in args.merge if (bl.DATA_DIR / "test1" / m).is_dir()]
+            analyze_test1.analyze(run.out, earlier)
         except Exception as e:  # noqa: BLE001 - the data is already saved
             print(f"Analysis failed ({e}). The data is safe; run: python scripts\\analyze_test1.py \"{run.out}\"")
 
