@@ -6,12 +6,20 @@ The script runs the bench instruments only. The chip is set by hand in the
 GUI on the laptop: whenever a chip setting has to change, the script stops,
 prints exactly what to set, and waits for Enter.
 
+Chip GUI v3.5 on the laptop (Board over USB):
+    Logic level OE ON, ADC_CLK "Off / External", PROG_CLK 1 MHz,
+    PROG_LOAD period 10 us (the chip syncs PROG_LOAD to ADC_CLK, so at
+    1 MHz ADC_CLK the 1 us default is too short), OFF_EN HIGH.
+    v3.5 always drives OFF_DATA LOW, so with OFF_EN HIGH the code is 0 and
+    error = setpoint. ARST follows PYNQ switch SW0 (down = reset) and
+    reloads the chip's default Kp/Ki/setpoint, so SW0 is only used BEFORE
+    programming, never after. The controller is held with PID_FRZ HIGH and
+    started by clicking PID_FRZ to LOW.
 Board state for this test:
-    inductor OUT (W7-W8 wire removed), e-load disconnected, JP8 open,
-    OFF_EN high, OFF_DATA low (code 0) unless a step says high (code 255).
+    inductor OUT (W7-W8 wire removed), e-load disconnected,
+    JP8 open (the generator drives ADC_CLK), JP1-JP7 fitted.
 Probes:
-    CH1 HI_PWM, CH2 LO_PWM, CH3 the signal that starts the controller
-    (PID_FRZ or ARST, whichever you release in the GUI), CH4 VSW.
+    CH1 HI_PWM, CH2 LO_PWM, CH3 PID_FRZ, CH4 VSW.
     DMM on the 1.4V test point. Supply output 1 to J1 and J2.
     Generator CH1 -> carrier J11 (ADC_CLK), CH2 -> carrier J9 (PWM_CLK).
 
@@ -53,7 +61,7 @@ VDD_CH = 1
 
 KPS = [1, 2, 4, 8]
 SETPOINTS = [32, 64, 128, 192, 255]
-EXTRA = [  # OFF_DATA high (code 255): zero and negative error
+EXTRA = [  # optional, needs OFF_DATA hand-wired high (code 255): zero and negative error
     {"kp": 4, "ki": 0, "sp": 255, "od": 1},
     {"kp": 4, "ki": 0, "sp": 128, "od": 1},
 ]
@@ -99,9 +107,8 @@ def ask(prompt, planned, dry):
 
 
 def gui_text(s):
-    od = "HIGH (code 255)" if s.get("od") else "LOW (code 0)"
-    return (f"In the GUI set:  Kp = {s['kp']}, Ki = {s['ki']}, setpoint = {s['sp']}, "
-            f"OFF_EN = 1, OFF_DATA = {od}.  Load it to the chip.")
+    return (f"In the GUI set:  Kp = {s['kp']}, Ki = {s['ki']}, Setpoint = {s['sp']}. "
+            "Press 'Send to shift register', then 'PROG_LOAD'. PID_FRZ LOW (running), OFF_EN HIGH.")
 
 
 class Run:
@@ -188,8 +195,11 @@ class Run:
             w.writeheader()
             w.writerows(rows)
         self.scope_pwm_view()
-        ask("In the GUI: reset the chip, then load your safe default settings "
-            "(controller held/frozen if you normally do that).", None, self.dry)
+        ask("Set up the GUI (v3.5, Board over USB):\n"
+            "  1. Logic level OE: ON.  ADC_CLK: Off / External.  PROG_CLK: 1 MHz.  PROG_LOAD period: 10 us.\n"
+            "  2. PID_FRZ HIGH (frozen).  OFF_EN HIGH.\n"
+            "  3. PYNQ SW0 down, then up (resets the chip and clears the integrator).\n"
+            "From here on, do not touch SW0 until the integral phase tells you to.", None, self.dry)
 
     def measure_point(self, step, s, phase, extra=None):
         self.guard()
@@ -228,7 +238,14 @@ class Run:
         for n, s in enumerate(steps, 1):
             if n < self.args.start_step:
                 continue
-            used = ask(f"[Proportional {n}/{len(steps)}] " + gui_text(s), None, self.dry)
+            text = f"[Proportional {n}/{len(steps)}] " + gui_text(s)
+            if s.get("od"):
+                text = (f"[Proportional {n}/{len(steps)}] OPTIONAL (code 255): v3.5 can't drive OFF_DATA high. "
+                        "To run this step, PID_FRZ HIGH, remove JP7 and jumper the OFF_DATA test point "
+                        "to the 1.4V test point. Type s to skip.\n" + gui_text(s) +
+                        ("\n(After the last of these steps: remove the jumper and refit JP7.)"
+                         if n == len(steps) else ""))
+            used = ask(text, None, self.dry)
             if used is None:
                 continue
             s = {**s, **used}
@@ -257,9 +274,11 @@ class Run:
             s = {"kp": 0, "ki": ki, "sp": RAMP_SP, "od": 0}
             tdiv = RAMP_TDIV
             while True:
-                used = ask(f"[Integral {n}/{len(KIS)}] HOLD the controller ({self.args.start_signal}), "
-                           f"then set Kp = 0 (or the smallest Kp allowed), Ki = {ki}, setpoint = {RAMP_SP}, "
-                           "OFF_EN = 1, OFF_DATA = LOW, and load it. Do NOT release yet.", None, self.dry)
+                used = ask(f"[Integral {n}/{len(KIS)}] Clear the integrator and program:\n"
+                           "  1. PID_FRZ HIGH (frozen).\n"
+                           "  2. PYNQ SW0 down, then up (reset: clears the integrator, loads chip defaults).\n"
+                           f"  3. Kp = 0, Ki = {ki}, Setpoint = {RAMP_SP}: Send to shift register, then PROG_LOAD.\n"
+                           "  Leave PID_FRZ HIGH for now.", None, self.dry)
                 if used is None:
                     break
                 s = {**s, **used}
@@ -269,7 +288,7 @@ class Run:
                 time.sleep(0.5)
                 print(f"\nScope armed on CH3 ({self.args.start_signal}, {self.args.start_edge.lower()} edge).")
                 if not self.dry:
-                    input(f"Now RELEASE the controller ({self.args.start_signal}) in the GUI, then press Enter... ")
+                    input("Now click PID_FRZ to LOW in the GUI (starts the ramp), then press Enter... ")
                 if not self.sc.wait_stopped(60):
                     print("  No trigger in 60 s. Check CH3 and the start edge (--start-edge).")
                     if self.dry:
