@@ -39,6 +39,7 @@ except ImportError:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchlib as bl  # noqa: E402
+import figlib  # noqa: E402
 
 COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "h"]
@@ -285,7 +286,6 @@ class Analysis:
         self.say(f"Highest load measured: {tops*1e3:.0f} mA")
         (self.out / "test3_summary.txt").write_text("\n".join(self.lines) + "\n")
         self.figure()
-        self.waveform_figure()
         self.gate_figure()
 
     def wave_ripple(self, r):
@@ -326,20 +326,24 @@ class Analysis:
 
     # ------------------------------------------------------------------
     def figure(self):
-        fig, axs = plt.subplots(2, 2, figsize=(11, 8.2), dpi=150)
-        # (a) VOUT vs duty
+        fig, axs = plt.subplots(2, 2, figsize=(10.4, 8.0), dpi=200)
+        # (a) the scope's capture of the switching node near 50 % duty and 200 mA
         ax = axs[0, 0]
-        d = np.linspace(0, 1, 50)
-        ax.plot(d * 100, d * self.vdd_nom, color=REF, lw=1.2, ls="--", label="D x VDD")
-        for k, iload in enumerate(FIG_LOADS):
-            pts = sorted([r for r in self.R if abs(r["i_set"] - iload) < 1e-6], key=lambda r: r["D"])
-            if pts:
-                ax.plot([r["D"] * 100 for r in pts], [r["vout"] for r in pts], color=COLORS[k], marker=MARKERS[k],
-                        ms=5, lw=1.5, label=f"{iload*1e3:.0f} mA")
-        style(ax, "(a) Output voltage against duty", "HI_PWM duty (%)", "VOUT (V)")
-        ax.set_xlim(0, 100)
-        ax.set_ylim(0, self.vdd_nom * 1.02)
-        ax.legend(frameon=False, fontsize=8, loc="upper left")
+        cand = [r for r in self.R if r["files"] and (self.out / f"{r['files']}.png").exists()]
+        if cand:
+            r0 = min(cand, key=lambda r: abs(r["D"] - 0.5) + abs(r["i_set"] - 0.2))
+            figlib.scope_panel(ax, self.out / f"{r0['files']}.png",
+                               f"(a) Scope: {r0['D']*100:.0f} % duty, {r0['i_load']*1e3:.0f} mA", style=style)
+        else:
+            d = np.linspace(0, 1, 50)
+            ax.plot(d * 100, d * self.vdd_nom, color=REF, lw=1.2, ls="--", label="D x VDD")
+            for k, iload in enumerate(FIG_LOADS):
+                pts = sorted([r for r in self.R if abs(r["i_set"] - iload) < 1e-6], key=lambda r: r["D"])
+                if pts:
+                    ax.plot([r["D"] * 100 for r in pts], [r["vout"] for r in pts], color=COLORS[k],
+                            marker=MARKERS[k], ms=5, lw=1.5, label=f"{iload*1e3:.0f} mA")
+            style(ax, "(a) Output voltage against duty", "HI_PWM duty (%)", "VOUT (V)")
+            ax.legend(frameon=False, fontsize=8, loc="upper left")
         # (b) deviation from D x VDD against load: every duty on one line of slope -R_eff
         ax = axs[0, 1]
         sps = sorted(self.by, key=lambda sp: self.by[sp][0]["D"])

@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchlib as bl  # noqa: E402
+import figlib  # noqa: E402
 
 STEPS = 512            # PWM counter steps per period
 CONV_CLKS = 22         # ADC_CLK cycles per conversion (one PI update)
@@ -706,7 +707,12 @@ class Analysis:
                 self.plot_prop(axs[0, 0])
                 if high:
                     self.plot_vs_sp(axs[0, 1], high, "b")
-                if low:
+                shot = figlib.find_scope_png(self.run, ["ramp_ki2", "ramp_ki4", "ramp_ki1"])
+                if shot is not None:     # (c) the scope's own capture of an integral ramp
+                    ki = shot.stem.replace("ramp_ki", "")
+                    figlib.scope_panel(axs[1, 0], shot, f"(c) Scope: Ki = {ki} ramp after PID_FRZ goes low",
+                                       style=style)
+                elif low:
                     top = max(p["duty_pct"] for p in self.pts if p["kp"] in low)
                     self.plot_vs_sp(axs[1, 0], low, "c", ymax=max(1.0, top * 1.25))
                 self.plot_ramps(axs[1, 1], "d")
