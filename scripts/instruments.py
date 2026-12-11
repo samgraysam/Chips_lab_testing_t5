@@ -158,6 +158,10 @@ def _sim_buck_reply(cmd, role):
         return f"{_SIM_BUCK['vdd'] - 0.002 * iin + random.uniform(-2e-4, 2e-4):.5f}"
     if role == "dmm" and c.startswith("READ?"):
         return f"{vout + random.uniform(-3e-5, 3e-5):.6f}"
+    if role == "eload" and c.startswith("CURR:RANG?"):
+        return "6.12"
+    if role == "eload" and c.startswith("CURR?"):
+        return "0"
     if role == "eload" and c.startswith("MEAS:VOLT"):
         return f"{max(vout - 0.004 * i, 0):.5f}"
     if role == "eload" and c.startswith("MEAS:CURR"):
@@ -376,16 +380,37 @@ class Eload(_Driver):
     def off(self):
         self.w("INP OFF")
 
+    def _try(self, cmd):
+        self.w(cmd)
+        return self.inst.error_queue()
+
     def setup_cc(self, i_max):
-        """Constant current at 0 A on the lowest range that covers i_max; input left OFF."""
+        """Constant current on the lowest range that covers i_max; input left OFF.
+        Each command is checked on its own, with a fallback, and the failing command is named."""
         self.w("INP OFF")
-        self.w("FUNC CURR")
-        self.w(f"CURR:RANG {i_max}")
-        self.w("CURR 0")
-        self.check("constant-current setup")
+        self.inst.error_queue()                       # clear anything left from before
+        e = self._try("FUNC CURR")
+        if e:
+            raise BenchError(f"eload: FUNC CURR -> {e}")
+        e = self._try(f"CURR:RANG {i_max}")
+        if e:
+            print(f"  e-load: CURR:RANG {i_max} -> {e}; using CURR:RANG MIN")
+            e2 = self._try("CURR:RANG MIN")
+            if e2:
+                print(f"  e-load: CURR:RANG MIN -> {e2}; leaving the range as it is")
+        self.i_min = bl.num(self.q("CURR? MIN")) or 0.0
+        e = self._try("CURR MIN")
+        if e:
+            raise BenchError(f"eload: CURR MIN -> {e}")
+        rng = bl.num(self.q("CURR:RANG?"))
+        print(f"  e-load: CC mode, range {rng} A, lowest setting {self.i_min} A")
+        if rng is not None and rng < i_max:
+            raise BenchError(f"eload range {rng} A is below the {i_max} A the test needs")
 
     def set_current(self, amps):
-        self.w(f"CURR {amps}")
+        e = self._try(f"CURR {max(amps, getattr(self, 'i_min', 0.0))}")
+        if e:
+            raise BenchError(f"eload: CURR {amps} -> {e}")
 
     def on(self):
         self.w("INP ON")

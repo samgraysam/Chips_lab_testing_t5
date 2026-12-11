@@ -241,8 +241,7 @@ class Run:
         return (float(np.mean(vs)) if vs else None), (float(np.mean(is_)) if is_ else None)
 
     def eload_set(self, amps):
-        if amps <= 0:
-            self.el.set_current(0)
+        if amps <= 0:                       # input off; the setting is left alone
             if self.eload_on:
                 self.el.off()
                 self.eload_on = False
