@@ -1,0 +1,30 @@
+
+=== ADC_CLK 5 MHz: 316 points (0 frozen dropped), ideal LSB 5.471 mV
+ linear range: codes 77..122 (46 codes), input 0.4216 .. 0.6802 V
+ fit T_k = -8.75 mV + 5.6372 mV x k ; gain 0.9705 (gain error -2.95 %)
+ offset: intercept -8.8 mV = -1.60 LSB; error at mid-range code 100: +1.43 LSB
+ DNL -0.52 .. +0.42 LSB (rms 0.18); INL -0.78 .. +0.59 LSB (rms 0.28); missing codes 0; transitions not found 0
+ transition noise sigma: median 1.22 LSB (6.69 mV)
+ ramp error rms 2.10 LSB (strays out: 0.92) -> ENOB 5.14 bits (6.32 without strays)
+ usable resolution over the linear range: log2(46) = 5.52; error-limited 2.66 bits
+ stray periods in the linear range 3.5 %; sigma per point median 0.00 LSB
+ code width (mV) by code band: 60-68: 112.06; 68-72: 16.32; 72-100: 6.08; 100-128: 4.88; 128-140: 3.18; 140-160: 1.24; 160-200: 0.17; 200-254: 0.04
+
+=== ADC_CLK 20 MHz: 252 points (14 frozen dropped), ideal LSB 5.471 mV
+ linear range: codes 85..123 (39 codes), input 0.4721 .. 0.6831 V
+ fit T_k = 2.17 mV + 5.5413 mV x k ; gain 0.9873 (gain error -1.27 %)
+ offset: intercept 2.2 mV = +0.40 LSB; error at mid-range code 104: +1.74 LSB
+ DNL -0.53 .. +0.20 LSB (rms 0.18); INL -1.11 .. +0.52 LSB (rms 0.31); missing codes 0; transitions not found 0
+ transition noise sigma: median 1.15 LSB (6.27 mV)
+ ramp error rms 2.32 LSB (strays out: 0.86) -> ENOB 4.99 bits (6.43 without strays)
+ usable resolution over the linear range: log2(39) = 5.29; error-limited 2.28 bits
+ stray periods in the linear range 3.2 %; sigma per point median 0.00 LSB
+ code width (mV) by code band: 60-68: 14.88; 68-72: 16.89; 72-100: 5.98; 100-128: 4.89; 128-140: 3.17; 140-160: 1.25; 160-200: 0.15; 200-254: 0.09
+
+--- per-point noise (trimmed std, LSB) by input band, and full-span ENOB ---
+5 MHz: 0.00-0.30 V: sd 0.57, stray 0.0 %; 0.30-0.42 V: sd 0.70, stray 1.5 %; 0.42-0.55 V: sd 0.86, stray 3.4 %; 0.55-0.68 V: sd 0.90, stray 3.6 %; 0.68-0.74 V: sd 1.39, stray 7.9 %; 0.74-0.77 V: sd 7.69, stray 7.9 %
+   full 0-VDD span vs ideal line: error rms 34.1 LSB, max 79 LSB -> ENOB 1.11
+   full 0-VDD span vs best-fit line: error rms 33.7 LSB, max 78 LSB -> ENOB 1.13
+20 MHz: 0.00-0.30 V: sd 0.28, stray 0.1 %; 0.30-0.42 V: sd 0.81, stray 0.9 %; 0.42-0.55 V: sd 0.79, stray 3.2 %; 0.55-0.68 V: sd 0.78, stray 3.2 %; 0.68-0.74 V: sd 1.41, stray 7.5 %; 0.74-0.77 V: sd 3.94, stray 7.9 %
+   full 0-VDD span vs ideal line: error rms 34.1 LSB, max 80 LSB -> ENOB 1.12
+   full 0-VDD span vs best-fit line: error rms 33.5 LSB, max 79 LSB -> ENOB 1.14
