@@ -27,16 +27,29 @@ import benchlib as bl
 class _SimRes:
     def __init__(self, address):
         self.address = address
+        self.role = address.split("::", 1)[1] if address.startswith("SIM::") else "?"
         self.timeout = 3000
         self.read_termination = "\n"
         self.write_termination = "\n"
         self._last = None
 
     def query(self, cmd):
+        if _SIM_BUCK["on"]:
+            r = _sim_buck_reply(cmd, self.role)
+            if r is not None:
+                return r + "\n"
         return _sim_reply(cmd) + "\n"
 
     def write(self, cmd):
         self._last = cmd
+        if self.role == "eload":
+            m = re.match(r"\s*(?:SOUR\w*:)?CURR\w*\s+([-+0-9.eE]+)\s*$", cmd, re.I)
+            if m:
+                _SIM_BUCK["iload"] = float(m.group(1))
+            if re.match(r"\s*INP\w*\s+(ON|1)\s*$", cmd, re.I):
+                _SIM_BUCK["eload_on"] = True
+            elif re.match(r"\s*INP\w*\s+(OFF|0)\s*$", cmd, re.I):
+                _SIM_BUCK["eload_on"] = False
         if re.match(r"\s*:DIG", cmd, re.I):
             _SIM_DPWM["seed"] = random.random()
         m3 = re.match(r"\s*:WGEN\d?:VOLT\w*:(HIGH|LOW)\s+([-+0-9.eE]+)", cmd, re.I)
@@ -57,6 +70,8 @@ class _SimRes:
     def read_raw(self):
         if self._last and self._last.upper().startswith(":DISP"):
             body = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+        elif _SIM_BUCK["on"] and self._last and "DATA" in self._last.upper():
+            body = _sim_buck_wave(_SIM_DPWM["src"])
         elif _SIM_DPWM["on"] and self._last and "DATA" in self._last.upper():
             body = _sim_dpwm_wave(_SIM_DPWM["src"])
         else:  # 1000 WORD points of a square wave
@@ -109,6 +124,78 @@ def _sim_dpwm_wave(ch):
             off = min(c + 2, 512)
             out.append(lo * (spc * off) + hi1 * (spc * (512 - off)))
     return b"".join(out)
+
+
+# Dry-run model of the power stage for Test 3: Kp 128 / code 0, so HI_PWM is on 2*SP - 1 counts
+# while 'running'; inductor, capacitor bank and switch resistances as on the board.
+_SIM_BUCK = {"on": False, "running": False, "sp": 0, "iload": 0.0, "eload_on": False,
+             "vdd": 1.40, "L": 44.2e-6, "C": 61e-6, "esr": 0.079, "rhs": 0.35, "rls": 0.22,
+             "dcr": 0.12, "pts": 100000, "window": 250e-6}
+
+
+def _sim_buck_state():
+    b = _SIM_BUCK
+    on = max(2 * b["sp"] - 1, 0) if b["running"] else 0
+    d = on / 512
+    fsw = 20e6 / 512
+    di = b["vdd"] * d * (1 - d) / (b["L"] * fsw)
+    reff = d * b["rhs"] + (1 - d) * b["rls"] + b["dcr"]
+    i0 = b["iload"] if b["eload_on"] else 0.0
+    vout = d * b["vdd"] - i0 * reff - (3 / 512) * 0.7 * (i0 > di / 2) + (3 / 512) * 0.7 * (i0 < di / 2) * (1 - 2 * i0 / max(di, 1e-9))
+    vout = max(vout, 0.0)
+    i = i0 if vout > 0.06 else i0 * vout / 0.06     # the e-load cannot sink near 0 V
+    loss = (i ** 2 + di ** 2 / 12) * reff + 1.5e-3
+    iin = (vout * i + loss) / b["vdd"] + 0.6e-3
+    return on, d, di, vout, i, iin
+
+
+def _sim_buck_reply(cmd, role):
+    c = cmd.strip().upper()
+    on, d, di, vout, i, iin = _sim_buck_state()
+    if role == "supply" and c.startswith("MEAS:CURR?") and "(@1)" in c:
+        return f"{iin + random.uniform(-2e-4, 2e-4):.6f}"
+    if role == "supply" and c.startswith("MEAS:VOLT?") and "(@1)" in c:
+        return f"{_SIM_BUCK['vdd'] - 0.002 * iin + random.uniform(-2e-4, 2e-4):.5f}"
+    if role == "dmm" and c.startswith("READ?"):
+        return f"{vout + random.uniform(-3e-5, 3e-5):.6f}"
+    if role == "eload" and c.startswith("MEAS:VOLT"):
+        return f"{max(vout - 0.004 * i, 0):.5f}"
+    if role == "eload" and c.startswith("MEAS:CURR"):
+        return f"{i + random.uniform(-2e-4, 2e-4):.5f}"
+    if role == "scope" and c.startswith(":WAV") and "PRE" in c:
+        n = _SIM_BUCK["pts"]
+        return f"1,0,{n},1,{_SIM_BUCK['window']/n:.6E},0,0,1.0E-04,-2.0,0"
+    return None
+
+
+def _sim_buck_wave(ch):
+    import numpy as np
+    b = _SIM_BUCK
+    on, d, di, vout, i, iin = _sim_buck_state()
+    n = b["pts"]
+    rng = np.random.default_rng(int(_SIM_DPWM.get("seed", 0) * 1e9))
+    t = np.arange(n) * b["window"] / n
+    cnt = (t / 50e-9 + rng.uniform(0, 512)) % 512
+    hs = (cnt >= 1) & (cnt < 1 + on)
+    ls = (cnt >= on + 3) if on else (cnt >= 2)
+    ph = cnt / 512                                   # ripple: rises during HS, falls during LS
+    tri = np.where(ph < d, ph / max(d, 1e-9), (1 - ph) / max(1 - d, 1e-9)) - 0.5
+    il = i + di * tri
+    vdd = b["vdd"] - 0.03 * il * hs
+    vsw = np.where(hs, vdd - il * b["rhs"], np.where(ls, -il * b["rls"], np.where(il > 0, -0.7, vdd + 0.7)))
+    if ch == 1:
+        v = np.where(hs, vsw + 1.3, 0.0)
+    elif ch == 2:
+        v = vsw
+    elif ch == 3:
+        ic = il - i
+        q = np.cumsum(ic) * (b["window"] / n)
+        v = b["esr"] * ic + (q - q.mean()) / b["C"]
+        v = v - v.mean()
+    else:
+        v = vdd
+    v = v + rng.normal(0, 4e-4, n)
+    return np.clip(np.rint((v + 2.0) / 1e-4), 0, 65535).astype("<u2").tobytes()
 
 
 def _sim_reply(cmd):
@@ -289,6 +376,23 @@ class Eload(_Driver):
     def off(self):
         self.w("INP OFF")
 
+    def setup_cc(self, i_max):
+        """Constant current at 0 A on the lowest range that covers i_max; input left OFF."""
+        self.w("INP OFF")
+        self.w("FUNC CURR")
+        self.w(f"CURR:RANG {i_max}")
+        self.w("CURR 0")
+        self.check("constant-current setup")
+
+    def set_current(self, amps):
+        self.w(f"CURR {amps}")
+
+    def on(self):
+        self.w("INP ON")
+
+    def read(self):
+        return bl.num(self.q("MEAS:VOLT?")), bl.num(self.q("MEAS:CURR?"))
+
 
 class Scope(_Driver):
     role = "scope"
@@ -389,14 +493,15 @@ class Scope(_Driver):
         self.w(":HARDcopy:INKSaver OFF")
         Path(path).write_bytes(self.block(":DISPlay:DATA? PNG,COLor", timeout_ms=30000))
 
-    def fetch(self, ch):
-        """After an acquisition has stopped: one channel's raw WORD data and its scaling."""
+    def fetch(self, ch, points=None):
+        """After an acquisition has stopped: one channel's raw WORD data and its scaling.
+        points=None asks for every raw point; a number asks the scope to decimate to about that many."""
         self.w(":WAVeform:POINts:MODE RAW")
         self.w(":WAVeform:FORMat WORD")
         self.w(":WAVeform:BYTeorder LSBFirst")
         self.w(":WAVeform:UNSigned 1")
         self.w(f":WAVeform:SOURce CHANnel{ch}")
-        self.w(":WAVeform:POINts MAX")
+        self.w(f":WAVeform:POINts {points or 'MAX'}")
         pre = self.q(":WAVeform:PREamble?")
         data = self.block(":WAVeform:DATA?", timeout_ms=120000)
         f = [bl.num(x) for x in (pre or "").split(",")]
@@ -471,7 +576,7 @@ def open_bench(roles=("supply", "generator", "scope", "dmm", "eload"), sim=False
         addr = entry.get("address") if isinstance(entry, dict) else entry
         if not addr and not sim:
             raise BenchError(f"No address for {role} in config/bench.json. Run bench_survey.py first.")
-        drv = cls[role](rm, addr or f"SIM::{role}")
+        drv = cls[role](rm, f"SIM::{role}" if sim else addr)
         if not sim and drv.idn == "?":
             raise BenchError(f"{role} at {addr} did not answer *IDN?. Is it on and connected?")
         bench[role] = drv
