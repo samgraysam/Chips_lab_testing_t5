@@ -197,7 +197,7 @@ class Analysis:
                             r["stage"] = "fine"
                         rows.append(r)
         self.check = [r for r in rows if r["stage"] == "check"]
-        self.events = [r for r in rows if r["stage"].startswith(("frozen", "shoot_through"))]
+        self.events = [r for r in rows if r["stage"] in ("latched", "overlap_cleared", "frozen", "skipped")]
         group = lambda stage: {float(r["adc_clk"]): [x for x in rows if x["stage"] == stage and float(x["adc_clk"]) == float(r["adc_clk"])]
                                for r in rows if r["stage"] == stage}
         self.coarse = {c: DCSweep(c, rs, self.vdd) for c, rs in sorted(group("coarse").items())}
@@ -216,7 +216,8 @@ class Analysis:
             L.append(f"Check: input {fnum(r['v_in']):.4f} V -> code {fnum(r['code_mean']):.2f}"
                      + (f", ADC input source {fnum(r['i_supply2'])*1e3:.1f} mA" if fnum(r.get('i_supply2')) is not None else ""))
         for e in self.events:
-            kind = "Shoot-through" if e["stage"] == "shoot_through" else f"Freeze ({e['stage'][7:]})"
+            kind = {"latched": "Latched (power cycled)", "overlap_cleared": "Shoot-through, cleared by itself",
+                    "frozen": "Freeze (reset)", "skipped": "Point skipped"}.get(e["stage"], e["stage"])
             L.append(f"{kind} at input {fnum(e['v_in']) if fnum(e['v_in']) is not None else float('nan'):.4f} V, "
                      f"point {e['n']}")
         summ = {"run": self.run.name, "dry_run": self.dry, "vdd": self.vdd, "coarse": [], "fine": [], "density": [],
@@ -238,14 +239,22 @@ class Analysis:
                          f"(ideal {r['lsb_ideal_mV']:.3f} mV)")
                 if r["input_step_lsb"] is not None:
                     L.append(f"  input steps {r['input_step_mV']:.2f} mV = {r['input_step_lsb']:.2f} code widths")
-                L.append(f"  from transitions: DNL {r['dnl_min']:+.2f} to {r['dnl_max']:+.2f}, INL {r['inl_min']:+.2f} "
-                         f"to {r['inl_max']:+.2f} (rms {r['inl_rms']:.2f}) LSB"
-                         + ("  (DNL limited by the input steps)" if (r["input_step_lsb"] or 0) > 0.5 else ""))
+                if name == "coarse" or (name == "fine" and clk in self.density):
+                    L.append("  DNL / INL: " + ("from the code-density test below" if clk in self.density
+                                                  else "steps too coarse; see the fine sweep"))
+                else:
+                    L.append(f"  from transitions: DNL {r['dnl_min']:+.2f} to {r['dnl_max']:+.2f}, INL {r['inl_min']:+.2f} "
+                             f"to {r['inl_max']:+.2f} (rms {r['inl_rms']:.2f}) LSB"
+                             + ("  (limited by the input steps)" if (r["input_step_lsb"] or 0) > 0.5 else ""))
+                if name == "coarse":
+                    continue
                 if r["noise_lsb"] is not None:
                     L.append(f"  input-referred noise {r['noise_lsb']:.2f} LSB rms")
-                e = enob(r["inl_rms"], r["noise_lsb"])
+                inl_rms = self.density[clk].r["inl_rms"] if clk in self.density else r["inl_rms"]
+                e = enob(inl_rms, r["noise_lsb"])
                 if e is not None:
-                    L.append(f"  static ENOB {e:.2f} bits (INL and noise over the measured span)")
+                    L.append(f"  static ENOB {e:.2f} bits (INL{' from code density' if clk in self.density else ''} "
+                             "and noise over the measured span)")
         for clk, d in self.density.items():
             r = d.r
             summ["density"].append(r)
