@@ -172,16 +172,20 @@ def reduce_capture(v1, v2, v3, v4, dt):
         out["hi_gate"] = float(v1[hs].mean())
     if ls.any():
         out["vsw_low"] = float(v2[ls].mean())
-    if len(segs) >= 2:
+    if len(segs) >= 2:      # period-averaged VOUT, 0.5 us smoothing removes the switching-edge spikes
         fold = np.mean(segs, axis=0)
-        out["ripple_fold_pp"] = float(fold.max() - fold.min())
+        w = max(int(0.5e-6 / dt), 1)
+        ext = np.concatenate([fold[-w:], fold, fold[:w]])
+        sm = np.convolve(ext, np.ones(w) / w, mode="same")[w:-w]
+        out["ripple_fold_pp"] = float(sm.max() - sm.min())
+        out["ripple_spike"] = float(np.max(np.abs(fold - sm)))
     return out
 
 
 class Run:
     FIELDS = ["stage", "n", "step", "sp", "duty_set", "duty_meas", "i_set", "i_load", "v_eload", "vout",
               "vdd_sup", "i_in", "p_in", "p_out", "eff", "loss", "vdd_board", "vdd_hs", "vsw_high", "vsw_low",
-              "hi_gate", "ripple_pp", "ripple_fold_pp", "periods", "note", "files", "time"]
+              "hi_gate", "ripple_pp", "ripple_fold_pp", "ripple_spike", "periods", "note", "files", "time"]
 
     def __init__(self, args):
         self.args, self.dry = args, args.dry_run
@@ -462,7 +466,7 @@ class Run:
                "loss": (p_in - p_out) if (p_in is not None and p_out is not None) else None,
                "files": tag or "", "time": time.time()}
         row.update({k: r.get(k) for k in ("duty_meas", "vdd_board", "vdd_hs", "vsw_high", "vsw_low", "hi_gate",
-                                          "ripple_pp", "ripple_fold_pp", "periods")})
+                                          "ripple_pp", "ripple_fold_pp", "ripple_spike", "periods")})
         notes = []
         if i_set > 0 and i_el is not None and abs(i_el - i_set) > max(0.005, 0.03 * i_set):
             notes.append("eload_short")

@@ -78,6 +78,25 @@ def linfit(x, y):
     return float(s), float(c)
 
 
+def fold_ripple(v1, v3, dt, smooth_s=0.5e-6):
+    """Period-averaged VOUT (aligned to HI_PWM rising edges), smoothed over smooth_s.
+    Returns (ripple p-p of the smoothed fold, largest spike removed by the smoothing)."""
+    spp = int((512 / PWM_CLK) / dt)
+    p2, p98 = np.percentile(v1, [2, 98])
+    if p98 - p2 < 0.5:
+        return None, None
+    hi = v1 > (p2 + p98) / 2
+    rise = np.flatnonzero(~hi[:-1] & hi[1:]) + 1
+    segs = [v3[r:r + spp] for r in rise if r + spp <= len(v3)]
+    if len(segs) < 2:
+        return None, None
+    fold = np.mean(segs, axis=0)
+    w = max(int(smooth_s / dt), 1)
+    ext = np.concatenate([fold[-w:], fold, fold[:w]])              # periodic edges
+    sm = np.convolve(ext, np.ones(w) / w, mode="same")[w:-w]
+    return float(sm.max() - sm.min()), float(np.max(np.abs(fold - sm)))
+
+
 def ripple_model(d, vdd, L, C, esr, n=2000):
     """Peak-to-peak VOUT ripple for a triangle inductor ripple into C with series ESR."""
     di = vdd * d * (1 - d) / (L * FSW)
@@ -129,6 +148,14 @@ class Analysis:
             r["D"] = (r["duty_meas"] if r["duty_meas"] is not None else r["duty_set"]) / 512
             r["vhs"] = (r["vdd_hs"] if r["vdd_hs"] is not None else r["vdd_board"] or self.vdd_nom) + self.cal
             r["dI"] = self.vdd_nom * r["D"] * (1 - r["D"]) / (self.L * FSW)
+            # input power at the board (VDD at the 1.4V test point x supply current): the supply leads are
+            # not part of the converter. The supply-terminal figures are kept as eff_sup / loss_sup.
+            r["eff_sup"], r["loss_sup"] = r["eff"], r["loss"]
+            if r["i_in"] is not None and r["vdd_board"] is not None:
+                p_in_b = (r["vdd_board"] + self.cal) * r["i_in"]
+                r["loss"] = p_in_b - (r["p_out"] or 0.0)
+                r["eff"] = (r["p_out"] / p_in_b) if (r["i_set"] > 0 and r["p_out"] is not None and p_in_b > 0) else None
+            self.wave_ripple(r)
         self.R = R
         sps = sorted({r["sp"] for r in R})
         self.by = {sp: sorted([r for r in R if r["sp"] == sp], key=lambda r: r["i_set"]) for sp in sps}
@@ -187,9 +214,18 @@ class Analysis:
                                            f"{g[0]:.2f}-{g[1]:.2f} V" if (s is not None and g) else f"{d*100:.0f} %: -"
                                            for d, s, g in per))
 
+        gl = {}
+        for r in R:
+            if r["hi_gate"] is not None and r["vsw_high"] is not None:
+                gl.setdefault(r["i_set"], []).append(r["hi_gate"] - r["vsw_high"])
+        self.gate = {k: float(np.median(v)) for k, v in sorted(gl.items())}
+        if self.gate:
+            self.say("  high-side gate drive (HI_PWM - VSW while on), median over duties: " +
+                     ", ".join(f"{k*1e3:.0f} mA {v:.2f} V" for k, v in self.gate.items()))
+
         # --- efficiency and losses ---
         E = [r for r in R if r["eff"] is not None and r["i_set"] >= 0.025 and "eload_short" not in (r["note"] or "")]
-        self.say("\nEfficiency (e-load power at VOUT / supply power):")
+        self.say("\nEfficiency (power at the VOUT test point / power into the board at the 1.4V test point):")
         if E:
             best = max(E, key=lambda r: r["eff"])
             self.say(f"  peak {best['eff']*100:.1f} % at {best['D']*100:.0f} % duty, {best['i_load']*1e3:.0f} mA "
@@ -199,6 +235,17 @@ class Analysis:
                 if xs:
                     self.say(f"  at {target*1e3:.0f} mA: " + ", ".join(f"{r['D']*100:.0f} % -> {r['eff']*100:.1f} %"
                                                                      for r in sorted(xs, key=lambda r: r["D"])))
+        Es = [r for r in E if r["eff_sup"] is not None]
+        if Es:
+            bs = max(Es, key=lambda r: r["eff_sup"])
+            w5 = [r for r in Es if abs(r["i_set"] - 0.5) < 1e-6]
+            self.say(f"  at the supply terminals (leads included): peak {bs['eff_sup']*100:.1f} %"
+                     + (", at 500 mA " + ", ".join(f"{r['D']*100:.0f} % -> {r['eff_sup']*100:.1f} %"
+                                                   for r in sorted(w5, key=lambda r: r["D"])) if w5 else ""))
+            lead = [((r["vdd_sup"] - r["vdd_board"] - self.cal) / r["i_in"]) for r in R
+                    if r["i_in"] and r["i_in"] > 0.1 and r["vdd_sup"] and r["vdd_board"]]
+            if lead:
+                self.say(f"  supply lead and board resistance to the 1.4V test point: {np.median(lead)*1e3:.0f} mohm")
         self.say("  loss fit P0 + R_loss x (I^2 + dI^2/12):")
         for sp, rs in self.by.items():
             u = [r for r in rs if r["loss"] is not None and r["i_load"] is not None]
@@ -212,18 +259,21 @@ class Analysis:
             self.say(f"  no-load input power {min(nl)*1e3:.1f} to {max(nl)*1e3:.1f} mW (logic, gate drive, ripple current)")
 
         # --- ripple ---
-        self.say(f"\nOutput ripple (period-averaged, AC, 20 MHz limit) against the model "
+        self.say(f"\nOutput ripple (period-averaged VOUT, 0.5 us smoothing to remove the switching-edge spikes) against the model "
                  f"(C {self.C40*1e6:.0f} uF, ESR {self.esr40*1e3:.0f} mohm at 40 kHz):")
         self.rip = []
         for sp, rs in self.by.items():
-            m = [r["ripple_fold_pp"] for r in rs if r["ripple_fold_pp"] is not None]
+            m = [r["rip_s"] for r in rs if r.get("rip_s") is not None]
+            spk = [r["spike"] for r in rs if r.get("spike") is not None]
+            if not m:                       # no saved captures: the per-point number (may include edge spikes)
+                m = [r["ripple_fold_pp"] for r in rs if r["ripple_fold_pp"] is not None]
             raw = [r["ripple_pp"] for r in rs if r["ripple_pp"] is not None]
             D = rs[0]["D"]
             pred, di = ripple_model(D, self.vdd_nom, self.L, self.C40, self.esr40)
             if m:
                 self.rip.append((D, float(np.median(m)), pred))
-                self.say(f"  {D*100:5.1f} %: {np.median(m)*1e3:5.1f} mV p-p (raw {np.median(raw)*1e3:5.1f}), model "
-                         f"{pred*1e3:5.1f} mV, inductor ripple {di*1e3:.0f} mA p-p")
+                self.say(f"  {D*100:5.1f} %: {np.median(m)*1e3:5.1f} mV p-p, model {pred*1e3:5.1f} mV, inductor ripple "
+                         f"{di*1e3:.0f} mA p-p" + (f"; edge spikes up to {max(spk)*1e3:.0f} mV" if spk else ""))
 
         # --- limits and events ---
         notes = [(r["D"], r["i_set"], r["note"]) for r in R if r["note"]]
@@ -236,6 +286,24 @@ class Analysis:
         (self.out / "test3_summary.txt").write_text("\n".join(self.lines) + "\n")
         self.figure()
         self.waveform_figure()
+        self.gate_figure()
+
+    def wave_ripple(self, r):
+        """From a saved capture: VOUT ripple of the period-averaged waveform after a 0.5 us moving
+        average (removes the edge spikes), and the spike amplitude the average removed."""
+        r["rip_s"] = r["spike"] = None
+        if not r.get("files"):
+            return
+        try:
+            def load(ch):
+                m = json.loads((self.out / f"{r['files']}_CH{ch}.json").read_text())
+                raw = np.frombuffer((self.out / f"{r['files']}_CH{ch}.bin").read_bytes(), dtype="<u2").astype(float)
+                return (raw - m["y_reference"]) * m["y_increment"] + m["y_origin"], m["x_increment"]
+            v1, dt = load(1)
+            v3, _ = load(3)
+        except (FileNotFoundError, KeyError):
+            return
+        r["rip_s"], r["spike"] = fold_ripple(v1, v3, dt)
 
     @staticmethod
     def pooled(x, y, g):
@@ -272,25 +340,29 @@ class Analysis:
         ax.set_xlim(0, 100)
         ax.set_ylim(0, self.vdd_nom * 1.02)
         ax.legend(frameon=False, fontsize=8, loc="upper left")
-        # (b) R_eff vs duty
+        # (b) deviation from D x VDD against load: every duty on one line of slope -R_eff
         ax = axs[0, 1]
-        if self.reff:
-            D = np.array([v[0] for v in self.reff.values()])
-            Rr = np.array([v[1] for v in self.reff.values()])
-            ax.plot(D * 100, Rr * 1e3, ls="none", marker="o", ms=6, color=COLORS[0], label="droop slope")
-            b, a = self.fitR
-            if a is not None:
-                ax.plot([0, 100], [a * 1e3, (a + b) * 1e3], color=COLORS[0], lw=1.5,
-                        label=f"line: {a*1e3:.0f} to {(a+b)*1e3:.0f} mohm")
-            if self.rhs_d and self.rls_d and a is not None:
-                rest = a - self.rls_d - self.dcr
-                pred = [(self.rls_d + self.dcr + rest) * 1e3, (self.rhs_d + self.dcr + rest) * 1e3]
-                ax.plot([0, 100], pred, color=COLORS[1], lw=1.5, ls="--",
-                        label=f"VSW plateaus: LS {self.rls_d*1e3:.0f}, HS {self.rhs_d*1e3:.0f} mohm")
-            ax.set_ylim(0, max(Rr.max() * 1.3, 0.1) * 1e3)
-        style(ax, "(b) Effective series resistance", "HI_PWM duty (%)", "R_eff (mohm)")
-        ax.set_xlim(0, 100)
-        ax.legend(frameon=False, fontsize=8, loc="lower right")
+        sps = sorted(self.by, key=lambda sp: self.by[sp][0]["D"])
+        ramp = [RAMP[int(round(i * (len(RAMP) - 1) / max(len(sps) - 1, 1)))] for i in range(len(sps))]
+        allx, ally = [], []
+        for k, sp in enumerate(sps):
+            pts = [r for r in self.by[sp] if r["i_load"] is not None]
+            x = [r["i_load"] * 1e3 for r in pts]
+            y = [(r["vout"] - r["D"] * r["vhs"]) * 1e3 for r in pts]
+            allx += x; ally += y
+            ax.plot(x, y, ls="none", marker=MARKERS[k % len(MARKERS)], ms=4, color=ramp[k], label=f"{pts[0]['D']*100:.0f} %")
+        b, a = self.fitR
+        if a is not None:
+            rm = (a + b * 0.5)
+            xx = np.array([0, max(allx)])
+            ax.plot(xx, -rm * xx, color=INK2, lw=1.2, ls="--", label=f"-{rm*1e3:.0f} mohm")
+        txt = []
+        if self.rhs_d and self.rls_d:
+            txt.append(f"R_HS {self.rhs_d*1e3:.0f} mohm, R_LS {self.rls_d*1e3:.0f} mohm")
+        txt.append(f"inductor DCR {self.dcr*1e3:.0f} mohm")
+        ax.text(0.98, 0.97, "\n".join(txt), transform=ax.transAxes, ha="right", va="top", fontsize=8, color=INK2)
+        style(ax, "(b) Output droop against load (all duties)", "Load current (mA)", "VOUT - D x VDD (mV)")
+        ax.legend(title="duty", frameon=False, fontsize=7, title_fontsize=8, ncol=2, loc="lower left")
         # (c) efficiency vs load
         ax = axs[1, 0]
         sps = sorted(self.by, key=lambda sp: self.by[sp][0]["D"])
@@ -302,7 +374,7 @@ class Analysis:
                 ax.plot([r["i_load"] * 1e3 for r in pts], [r["eff"] * 100 for r in pts], color=ramp[k],
                         marker=MARKERS[k % len(MARKERS)], ms=4, lw=1.5, label=f"{pts[0]['D']*100:.0f} %")
         style(ax, "(c) Efficiency against load", "Load current (mA)", "Efficiency (%)")
-        ax.set_ylim(0, 100)
+        ax.set_ylim(40, 100)
         ax.legend(title="duty", frameon=False, fontsize=7, title_fontsize=8, ncol=3, loc="lower center")
         # (d) ripple vs duty
         ax = axs[1, 1]
@@ -312,7 +384,7 @@ class Analysis:
                     color=REF, lw=1.2, ls="--", label=f"model ({self.C40*1e6:.0f} uF, {self.esr40*1e3:.0f} mohm)")
             ax.plot([x[0] * 100 for x in self.rip], [x[1] * 1e3 for x in self.rip], ls="none", marker="o", ms=6,
                     color=COLORS[0], label="measured")
-        style(ax, "(d) Output ripple (peak-to-peak)", "HI_PWM duty (%)", "Ripple (mV)")
+        style(ax, "(d) Output ripple (peak-to-peak, edge spikes removed)", "HI_PWM duty (%)", "Ripple (mV)")
         ax.set_xlim(0, 100)
         ax.set_ylim(bottom=0)
         ax.legend(frameon=False, fontsize=8, loc="lower center")
@@ -358,6 +430,27 @@ class Analysis:
         fig.tight_layout()
         fig.savefig(self.out / "fig10e_waveforms.png")
         plt.close(fig)
+
+
+def _gate_figure(self):
+    """High-side gate drive (HI_PWM - VSW while the high side conducts) against load, each duty."""
+    sps = sorted(self.by, key=lambda sp: self.by[sp][0]["D"])
+    ramp = [RAMP[int(round(i * (len(RAMP) - 1) / max(len(sps) - 1, 1)))] for i in range(len(sps))]
+    fig, ax = plt.subplots(figsize=(5.2, 3.6), dpi=200)
+    for k, sp in enumerate(sps):
+        pts = [r for r in self.by[sp] if r["hi_gate"] is not None and r["vsw_high"] is not None]
+        ax.plot([r["i_load"] * 1e3 for r in pts], [r["hi_gate"] - r["vsw_high"] for r in pts], color=ramp[k],
+                marker=MARKERS[k % len(MARKERS)], ms=3.5, lw=1.2, label=f"{pts[0]['D']*100:.0f} %")
+    style(ax, "High-side gate drive against load", "Load current (mA)", "HI_PWM - VSW (V)")
+    ax.legend(title="duty", frameon=False, fontsize=6.5, title_fontsize=7, ncol=3, loc="lower right")
+    if self.meta.get("dry_run"):
+        fig.suptitle("DRY RUN: simulated bench, not measured data", color="#ec4647", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(self.out / "fig10f_gate_drive.png")
+    plt.close(fig)
+
+
+Analysis.gate_figure = _gate_figure
 
 
 def zip_run(run):

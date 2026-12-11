@@ -1,0 +1,54 @@
+Test 3 run 20261211_005005: 79 points at 9 duties; CH4 offset +2.5 mV (from the supply readback at no load)
+
+Droop at each duty (VOUT - D x VDD_hs against load, fit where the inductor current stays positive):
+  duty %   loads fitted   R_eff (mohm)   intercept (mV)   no-load VOUT - D x VDD (mV)
+    10.0       4               198           -1.8               4.9
+    19.7       6               197           -2.0               5.9
+    29.9       5               197           -2.3               6.4
+    39.6       5               198           -2.0               7.1
+    49.8       5               200           -1.7               7.1
+    60.0       5               199           -1.9               7.1
+    69.7       5               202           -1.2               7.0
+    79.9       6               201           -1.6               6.0
+    89.7       6               203           -1.6               5.7
+  line through R_eff(D): R_LS' = 196 mohm (D = 0), R_HS' = 203 mohm (D = 1)  [both include the 120 mohm inductor DCR and the board path]
+
+Switch resistance from the VSW plateaus (slope against load, pooled over duties):
+  R_HS = 83 mohm  (VDD at the 1.4V test point to the VSW test point)
+  R_LS = 75 mohm  (VSW test point to ground)
+  rest of the path R_eff(0) - R_LS - DCR = 1 mohm (inductor terminals, traces, jacks)
+  per duty: 10 %: R_HS 80 mohm, HS gate drive 1.30-1.90 V; 20 %: R_HS 82 mohm, HS gate drive 1.26-1.91 V; 30 %: R_HS 84 mohm, HS gate drive 1.22-1.92 V; 40 %: R_HS 85 mohm, HS gate drive 1.20-1.93 V; 50 %: R_HS 84 mohm, HS gate drive 1.19-1.93 V; 60 %: R_HS 80 mohm, HS gate drive 1.18-1.94 V; 70 %: R_HS 83 mohm, HS gate drive 1.18-1.93 V; 80 %: R_HS 81 mohm, HS gate drive 1.20-1.93 V; 90 %: R_HS 83 mohm, HS gate drive 1.21-1.93 V
+  high-side gate drive (HI_PWM - VSW while on), median over duties: 0 mA 1.20 V, 25 mA 1.28 V, 50 mA 1.47 V, 100 mA 1.61 V, 150 mA 1.67 V, 200 mA 1.83 V, 300 mA 1.90 V, 400 mA 1.92 V, 500 mA 1.93 V
+
+Efficiency (power at the VOUT test point / power into the board at the 1.4V test point):
+  peak 97.0 % at 90 % duty, 100 mA (VOUT 1.229 V)
+  at 100 mA: 10 % -> 77.4 %, 20 % -> 86.1 %, 30 % -> 88.8 %, 40 % -> 90.9 %, 50 % -> 92.4 %, 60 % -> 93.6 %, 70 % -> 95.2 %, 80 % -> 96.2 %, 90 % -> 97.0 %
+  at 200 mA: 10 % -> 67.1 %, 20 % -> 81.2 %, 30 % -> 86.4 %, 40 % -> 89.1 %, 50 % -> 91.1 %, 60 % -> 92.6 %, 70 % -> 94.0 %, 80 % -> 95.1 %, 90 % -> 96.0 %
+  at 500 mA: 20 % -> 60.3 %, 30 % -> 72.5 %, 40 % -> 78.7 %, 50 % -> 82.8 %, 60 % -> 85.7 %, 70 % -> 87.9 %, 80 % -> 89.7 %, 90 % -> 91.2 %
+  at the supply terminals (leads included): peak 96.8 %, at 500 mA 20 % -> 60.1 %, 30 % -> 72.2 %, 40 % -> 78.2 %, 50 % -> 82.1 %, 60 % -> 84.9 %, 70 % -> 86.9 %, 80 % -> 88.6 %, 90 % -> 89.9 %
+  supply lead and board resistance to the 1.4V test point: 45 mohm
+  loss fit P0 + R_loss x (I^2 + dI^2/12):
+     10.0 %: P0   1.3 mW, R_loss  207 mohm (droop R_eff 198)
+     19.7 %: P0   1.8 mW, R_loss  215 mohm (droop R_eff 197)
+     29.9 %: P0   2.5 mW, R_loss  220 mohm (droop R_eff 197)
+     39.6 %: P0   3.0 mW, R_loss  224 mohm (droop R_eff 198)
+     49.8 %: P0   3.1 mW, R_loss  226 mohm (droop R_eff 200)
+     60.0 %: P0   3.0 mW, R_loss  225 mohm (droop R_eff 199)
+     69.7 %: P0   2.6 mW, R_loss  222 mohm (droop R_eff 202)
+     79.9 %: P0   2.0 mW, R_loss  219 mohm (droop R_eff 201)
+     89.7 %: P0   1.4 mW, R_loss  214 mohm (droop R_eff 203)
+  no-load input power 1.7 to 4.4 mW (logic, gate drive, ripple current)
+
+Output ripple (period-averaged VOUT, 0.5 us smoothing to remove the switching-edge spikes) against the model (C 61 uF, ESR 79 mohm at 40 kHz):
+   10.0 %:   8.4 mV p-p, model   6.9 mV, inductor ripple 73 mA p-p; edge spikes up to 21 mV
+   19.7 %:  13.8 mV p-p, model  11.7 mV, inductor ripple 128 mA p-p; edge spikes up to 23 mV
+   29.9 %:  17.8 mV p-p, model  14.8 mV, inductor ripple 170 mA p-p; edge spikes up to 24 mV
+   39.6 %:  19.7 mV p-p, model  16.2 mV, inductor ripple 194 mA p-p; edge spikes up to 24 mV
+   49.8 %:  20.6 mV p-p, model  16.7 mV, inductor ripple 203 mA p-p; edge spikes up to 24 mV
+   60.0 %:  19.8 mV p-p, model  16.2 mV, inductor ripple 195 mA p-p; edge spikes up to 24 mV
+   69.7 %:  18.2 mV p-p, model  14.8 mV, inductor ripple 171 mA p-p; edge spikes up to 24 mV
+   79.9 %:  14.4 mV p-p, model  11.8 mV, inductor ripple 130 mA p-p; edge spikes up to 25 mV
+   89.7 %:   8.4 mV p-p, model   7.1 mV, inductor ripple 75 mA p-p; edge spikes up to 21 mV
+
+Load raising stopped at: 10 % at 300 mA (droop_limit)
+Highest load measured: 500 mA
