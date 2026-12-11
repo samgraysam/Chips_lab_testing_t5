@@ -97,6 +97,63 @@ class DCSweep:
         tot = self.H.sum(1, keepdims=True)
         tot[tot == 0] = 1
         self.P = np.cumsum(self.H[:, ::-1], axis=1)[:, ::-1] / tot     # P[:, k] = fraction with code >= k
+        k = np.arange(256)
+        cum = np.cumsum(self.H, axis=1) / tot
+        self.med = np.array([float(np.searchsorted(c, 0.5)) for c in cum]) if len(self.v) else np.array([])
+        self.mode = self.H.argmax(1) if len(self.v) else np.array([])
+        # stray codes: periods more than 3 codes from the point's most common code
+        self.stray = np.array([h[np.abs(k - m) > 3].sum() / max(h.sum(), 1) for h, m in zip(self.H, self.mode)])
+        # mean of the periods within 3 codes of the usual code: sub-LSB resolution, strays left out
+        self.tmean = np.array([float((h * k)[np.abs(k - m) <= 3].sum() / max(h[np.abs(k - m) <= 3].sum(), 1))
+                               for h, m in zip(self.H, self.mode)]) if len(self.v) else np.array([])
+
+    def local_width(self, span=5):
+        """Input change per code (V) around each point, from a straight fit to `span` neighbours."""
+        w = np.full(len(self.v), np.nan)
+        for i in range(len(self.v)):
+            j0, j1 = max(0, i - span // 2), min(len(self.v), i + span // 2 + 1)
+            if j1 - j0 >= 3 and np.ptp(self.v[j0:j1]) > 0:
+                s = np.polyfit(self.v[j0:j1], self.med[j0:j1], 1)[0]
+                w[i] = 1 / s if s > 1e-6 else np.inf
+        return w
+
+    def linear(self, tol=0.3):
+        """The longest input range where the code width is within tol of the ideal LSB:
+        gain, offset and INL there, from the median code of each point."""
+        if len(self.v) < 8:
+            return None
+        w = self.local_width()
+        good = np.isfinite(w) & (np.abs(w / self.lsb - 1) < tol)
+        best, cur = (0, 0), None
+        for i, g in enumerate(good):
+            if g and cur is None:
+                cur = i
+            if (not g or i == len(good) - 1) and cur is not None:
+                end = i + 1 if g else i
+                if end - cur > best[1] - best[0]:
+                    best = (cur, end)
+                cur = None
+        i0, i1 = best
+        if i1 - i0 < 6:
+            return None
+        sel = slice(i0 + 1, i1 - 1)                       # drop the edge points, where the slope is changing
+        v, c = self.v[sel], self.tmean[sel]
+        a, b = np.polyfit(v, c, 1)
+        resid = c - (a * v + b)
+        ideal = 1 / self.lsb
+        vmid = float(np.mean(v))
+        self.lin = {"v": v, "code": c, "inl": resid, "fit": (a, b)}
+        return {"v_from": float(v[0]), "v_to": float(v[-1]), "code_from": float(c[0]), "code_to": float(c[-1]),
+                "codes_spanned": float(c[-1] - c[0]), "code_width_mV": float(1e3 / a), "gain": float(a / ideal),
+                "offset_lsb": float((a * vmid + b) - (vmid / self.lsb - 0.5)),
+                "inl_rms": float(resid.std()), "inl_max": float(np.abs(resid).max()),   # mean code vs input line
+                "stray_pct": float(100 * self.stray[sel].mean()), "points": int(len(v))}
+
+    def ends(self):
+        """Where the code stops following the input at each end."""
+        lo = float(np.median(self.med[:3])) if len(self.med) >= 3 else None
+        top = np.nonzero(self.med >= 250)[0]
+        return {"bottom_code": lo, "v_reaches_250": float(self.v[top[0]]) if top.size else None}
 
     def crossing(self, p, level):
         above = np.nonzero(p >= level)[0]
@@ -149,23 +206,27 @@ class DCSweep:
 
 
 class Density:
-    def __init__(self, clk, h):
+    """Code-density DNL/INL over codes c0..c1 (default 1..254): DNL_k = h_k / mean - 1."""
+    def __init__(self, clk, h, rng=None):
         self.clk, self.h = clk, h
-        core = h[1:255]
+        c0, c1 = (1, 254) if rng is None else (int(np.ceil(rng[0])) + 1, int(np.floor(rng[1])) - 1)
+        self.c0, self.c1 = c0, c1
+        core = h[c0:c1 + 1]
         self.mean_hits = core.mean() if core.sum() else 0
         self.dnl = np.full(256, np.nan)
         self.inl = np.full(256, np.nan)
         if self.mean_hits > 0:
-            self.dnl[1:255] = core / self.mean_hits - 1
-            run = np.concatenate([[0.0], np.cumsum(self.dnl[1:254])])      # INL at codes 1..254 (start edges)
-            run -= np.linspace(run[0], run[-1], run.size)                   # endpoint fit
-            self.inl[1:255] = run
+            self.dnl[c0:c1 + 1] = core / self.mean_hits - 1
+            run = np.concatenate([[0.0], np.cumsum(self.dnl[c0:c1])])     # INL at the start edges of c0..c1
+            run -= np.linspace(run[0], run[-1], run.size)                 # endpoint fit
+            self.inl[c0:c1 + 1] = run
         d, i_ = self.dnl[np.isfinite(self.dnl)], self.inl[np.isfinite(self.inl)]
-        self.r = {"adc_clk_hz": clk, "periods": int(h.sum()), "mean_hits_per_code": float(self.mean_hits),
+        self.r = {"adc_clk_hz": clk, "codes": [c0, c1], "periods": int(h.sum()),
+                  "mean_hits_per_code": float(self.mean_hits),
                   "dnl_min": float(d.min()) if d.size else None, "dnl_max": float(d.max()) if d.size else None,
                   "inl_min": float(i_.min()) if i_.size else None, "inl_max": float(i_.max()) if i_.size else None,
                   "inl_rms": float(np.sqrt(np.mean(i_ ** 2))) if i_.size else None,
-                  "missing_codes": [int(k) for k in range(1, 255) if h[k] == 0],
+                  "missing_codes": [int(k) for k in range(c0, c1 + 1) if h[k] == 0],
                   "dnl_noise_lsb": float(1 / np.sqrt(self.mean_hits)) if self.mean_hits else None,
                   "end_hits": [int(h[0]), int(h[255])]}
 
@@ -222,39 +283,40 @@ class Analysis:
                      f"point {e['n']}")
         summ = {"run": self.run.name, "dry_run": self.dry, "vdd": self.vdd, "coarse": [], "fine": [], "density": [],
                 "events": [{"stage": e["stage"], "v_in": fnum(e["v_in"]), "n": e["n"]} for e in self.events]}
+        self.lin_ranges = {}
         for name, group in (("coarse", self.coarse), ("fine", self.fine)):
             for clk, s in group.items():
-                r = s.analyse()
-                summ[name].append(r)
+                if name == "coarse" and clk in self.fine:
+                    L.append("")
+                    e = s.ends()
+                    L.append(f"Coarse scan, ADC_CLK {mhz(clk)}: {len(s.v)} points; code {e['bottom_code']:.0f} at the lowest "
+                             f"inputs" + (f", 250 reached at {e['v_reaches_250']:.3f} V" if e["v_reaches_250"] else ""))
+                    continue
+                r = s.linear()
+                e = s.ends()
+                summ[name].append({"adc_clk_hz": clk, "linear": r, "ends": e, "points": len(s.v)})
                 L.append("")
-                L.append(f"{name.capitalize()} DC sweep, ADC_CLK {mhz(clk)}: {r['points']} points"
-                         + ("  [code falls with input: inverted]" if s.inverted else ""))
-                if "offset_mV" not in r:
-                    L.append("  not enough transitions")
+                L.append(f"{name.capitalize()} DC sweep, ADC_CLK {mhz(clk)}: {len(s.v)} points (median code per point)")
+                if r is None:
+                    L.append("  no range where the code width is within 30 % of the ideal LSB")
                     continue
-                L.append(f"  codes {r['first_code']} to {r['last_code']} between {r['T_first_V']:.4f} V and "
-                         f"{r['T_last_V']:.4f} V")
-                L.append(f"  offset {r['offset_mV']:+.1f} mV ({r['offset_ideal_lsb']:+.1f} ideal LSB); gain "
-                         f"{r['gain']:.3f} x ideal span; measured code width {r['lsb_fit_mV']:.3f} mV "
-                         f"(ideal {r['lsb_ideal_mV']:.3f} mV)")
-                if r["input_step_lsb"] is not None:
-                    L.append(f"  input steps {r['input_step_mV']:.2f} mV = {r['input_step_lsb']:.2f} code widths")
-                if name == "coarse" or (name == "fine" and clk in self.density):
-                    L.append("  DNL / INL: " + ("from the code-density test below" if clk in self.density
-                                                  else "steps too coarse; see the fine sweep"))
-                else:
-                    L.append(f"  from transitions: DNL {r['dnl_min']:+.2f} to {r['dnl_max']:+.2f}, INL {r['inl_min']:+.2f} "
-                             f"to {r['inl_max']:+.2f} (rms {r['inl_rms']:.2f}) LSB"
-                             + ("  (limited by the input steps)" if (r["input_step_lsb"] or 0) > 0.5 else ""))
-                if name == "coarse":
-                    continue
-                if r["noise_lsb"] is not None:
-                    L.append(f"  input-referred noise {r['noise_lsb']:.2f} LSB rms")
-                inl_rms = self.density[clk].r["inl_rms"] if clk in self.density else r["inl_rms"]
-                e = enob(inl_rms, r["noise_lsb"])
-                if e is not None:
-                    L.append(f"  static ENOB {e:.2f} bits (INL{' from code density' if clk in self.density else ''} "
-                             "and noise over the measured span)")
+                self.lin_ranges[clk] = (r["code_from"], r["code_to"], r["v_from"], r["v_to"])
+                L.append(f"  linear range {r['v_from']:.3f} to {r['v_to']:.3f} V, codes {r['code_from']:.0f} to "
+                         f"{r['code_to']:.0f} ({r['codes_spanned']:.0f} codes)")
+                L.append(f"  there: code width {r['code_width_mV']:.2f} mV (ideal {s.lsb*1e3:.2f}), gain {r['gain']:.3f}, "
+                         f"offset {r['offset_lsb']:+.1f} LSB from ideal, INL {r['inl_rms']:.2f} LSB rms "
+                         f"({r['inl_max']:.2f} max; mean code vs a straight line, DC steps)")
+                L.append(f"  stray codes (more than 3 from the point's usual code): {r['stray_pct']:.1f} % of periods")
+                L.append(f"  below {r['v_from']:.2f} V the code flattens to {e['bottom_code']:.0f} (codes below never appear)"
+                         + (f"; above {r['v_to']:.2f} V it races to 255, reaching 250 by {e['v_reaches_250']:.3f} V"
+                            if e["v_reaches_250"] else ""))
+                nz = s.ends()
+                ok = np.isfinite(s.med)
+                L.append(f"  usable range about {r['v_to'] - r['v_from']:.2f} V = {r['codes_spanned']:.0f} codes "
+                         f"= {np.log2(max(r['codes_spanned'], 1)):.1f} bits, against 8 bits over 0 V to VDD")
+        for clk in list(self.density):
+            if clk in self.lin_ranges:        # normalise over the linear range only
+                self.density[clk] = Density(clk, self.density[clk].h, self.lin_ranges[clk][:2])
         for clk, d in self.density.items():
             r = d.r
             summ["density"].append(r)
@@ -262,21 +324,17 @@ class Analysis:
             if not r["mean_hits_per_code"]:
                 L.append(f"Code density, ADC_CLK {mhz(clk)}: no hits recorded")
                 continue
-            L.append(f"Code density, ADC_CLK {mhz(clk)}: {r['periods']} periods, {r['mean_hits_per_code']:.0f} hits "
-                     f"per code (DNL uncertainty about {r['dnl_noise_lsb']:.2f} LSB)")
+            L.append(f"Code density, ADC_CLK {mhz(clk)}: codes {r['codes'][0]} to {r['codes'][1]}, {r['periods']} periods, "
+                     f"{r['mean_hits_per_code']:.0f} hits per code (DNL uncertainty about {r['dnl_noise_lsb']:.2f} LSB)")
             L.append(f"  DNL {r['dnl_min']:+.2f} to {r['dnl_max']:+.2f} LSB; INL {r['inl_min']:+.2f} to "
                      f"{r['inl_max']:+.2f} LSB (rms {r['inl_rms']:.2f})")
             L.append(f"  missing codes: {', '.join(map(str, r['missing_codes'])) if r['missing_codes'] else 'none'}")
-            if r["end_hits"][0] < 2 * r["mean_hits_per_code"]:
-                L.append("  WARNING: the triangle barely reaches the bottom code; lower the window start")
         tr = []
-        for clk, s in self.fine.items():
-            if hasattr(s, "dnl"):
-                tr += [{"adc_clk": clk, "code": k, "T_V": s.T[k], "sigma_V": s.S[k], "dnl_dc": s.dnl[k], "inl_dc": s.inl[k],
-                        "dnl_density": self.density[clk].dnl[k] if clk in self.density else None,
-                        "inl_density": self.density[clk].inl[k] if clk in self.density else None} for k in range(256)]
+        for clk, s_ in self.fine.items():
+            for v, md, mo, st in zip(s_.v, s_.med, s_.mode, s_.stray):
+                tr.append({"adc_clk": clk, "v_in": v, "code_median": md, "code_mode": mo, "stray_frac": st})
         if tr:
-            with open(self.out / "codes.csv", "w", newline="") as f:
+            with open(self.out / "points_summary.csv", "w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=tr[0].keys())
                 w.writeheader()
                 w.writerows(tr)
@@ -288,55 +346,67 @@ class Analysis:
         print("\n" + txt)
 
     def figure(self):
-        if not (self.coarse or self.fine or self.density):
+        sweeps = self.fine or self.coarse
+        if not sweeps:
             return False
         fig, axs = plt.subplots(2, 2, figsize=(10.4, 7.6), dpi=200)
         a, b, c, d = axs[0, 0], axs[0, 1], axs[1, 0], axs[1, 1]
-        clks = sorted(set(self.coarse) | set(self.fine) | set(self.density))
+        clks = sorted(sweeps)
         col = {k: COLORS[i % 2] for i, k in enumerate(clks)}
         mk = {k: MARKERS[i % 2] for i, k in enumerate(clks)}
-        # (a) whole range
+        lsb = self.vdd / 256
         vv = np.linspace(0, self.vdd, 1000)
-        a.plot(vv, np.clip(np.floor(vv / (self.vdd / 256)), 0, 255), color="#999999", linewidth=1, linestyle="--",
+        # (a) transfer curve
+        a.plot(vv, np.clip(np.floor(vv / lsb), 0, 255), color="#999999", linewidth=1, linestyle="--",
                label="ideal, 0 V to VDD")
         for clk in clks:
-            src = self.coarse.get(clk) or self.fine.get(clk)
-            if src is not None and len(src.v):
-                a.plot(src.v, src.mean, mk[clk], color=col[clk], ms=2.5, linestyle="none", label=f"ADC_CLK {mhz(clk)}")
+            s = sweeps[clk]
+            a.plot(s.v, s.med, mk[clk], color=col[clk], ms=2.5, linestyle="none", label=f"ADC_CLK {mhz(clk)}")
+        if self.lin_ranges:
+            v0 = min(r[2] for r in self.lin_ranges.values())
+            v1 = max(r[3] for r in self.lin_ranges.values())
+            for ax in (a, b):
+                ax.axvspan(v0, v1, color="#e9f2fc", zorder=0)
+            a.text((v0 + v1) / 2, 245, "linear range", ha="center", fontsize=8, color=INK2)
         a.set_xlim(0, self.vdd)
         a.set_ylim(-5, 262)
         a.legend(frameon=False, fontsize=8, loc="upper left")
-        style(a, "(a) Transfer curve, 0 V to VDD", "ADC input (V)", "Code (mean over periods)")
-        # (b) the active window with the endpoint line
-        for clk, s in self.fine.items():
-            if len(s.v):
-                b.plot(s.v * 1e3, s.mean, mk[clk], color=col[clk], ms=2, linestyle="none", label=f"ADC_CLK {mhz(clk)}")
-                if hasattr(s, "lsb_fit"):
-                    x = np.array([s.T[s.k0] - 0.5 * s.lsb_fit, s.T[s.k1] + 0.5 * s.lsb_fit])
-                    b.plot(x * 1e3, [s.k0 - 0.5, s.k1 + 0.5], color=col[clk], linewidth=0.8, linestyle="--")
-        b.legend(frameon=False, fontsize=8, loc="upper left")
-        b.text(0.98, 0.03, "dashed: endpoint line", transform=b.transAxes, ha="right", va="bottom", fontsize=8, color=INK2)
-        style(b, "(b) Active input range", "ADC input (mV)", "Code (mean over periods)")
-        # (c, d) DNL and INL: density when present, else from DC transitions
-        k = np.arange(256)
-        meth = "code density" if self.density else "DC transitions"
+        style(a, "(a) Transfer curve", "ADC input (V)", "Code (median per point)")
+        # (b) code width along the input
         for clk in clks:
-            if clk in self.density:
-                dn, il = self.density[clk].dnl, self.density[clk].inl
-            elif clk in self.fine and hasattr(self.fine[clk], "dnl"):
-                dn, il = self.fine[clk].dnl, self.fine[clk].inl
-            else:
-                continue
-            c.plot(k, dn, color=col[clk], linewidth=1.0, drawstyle="steps-mid", label=f"ADC_CLK {mhz(clk)}")
-            d.plot(k, il, color=col[clk], linewidth=1.2, label=f"ADC_CLK {mhz(clk)}")
-        for ax in (c, d):
-            ax.axhline(0, color=INK, linewidth=0.8, linestyle="--")
-            ax.set_xlim(0, 256)
-            ax.legend(frameon=False, fontsize=8, loc="best")
+            s = sweeps[clk]
+            w = s.local_width() * 1e3
+            ok = np.isfinite(w) & (w > 0)
+            b.plot(s.v[ok], w[ok], "-", color=col[clk], linewidth=1.2, label=f"ADC_CLK {mhz(clk)}")
+        b.axhline(lsb * 1e3, color=INK, linewidth=0.8, linestyle="--")
+        b.text(0.02, lsb * 1e3 * 1.15, f"ideal {lsb*1e3:.2f} mV", transform=b.get_yaxis_transform(), fontsize=8,
+               color=INK2)
+        b.set_yscale("log")
+        b.set_ylim(0.1, 300)
+        b.set_xlim(0, self.vdd)
+        b.legend(frameon=False, fontsize=8, loc="upper right")
+        style(b, "(b) Code width along the input", "ADC input (V)", "Input per code (mV, log)")
+        # (c) INL in the linear range: density if present, else DC residual
+        for clk in clks:
+            if clk in self.density and self.density[clk].mean_hits:
+                k = np.arange(256)
+                c.plot(k, self.density[clk].inl, color=col[clk], linewidth=1.2, label=f"{mhz(clk)}, code density")
+            elif hasattr(sweeps[clk], "lin"):
+                ln = sweeps[clk].lin
+                c.plot(ln["code"], ln["inl"], mk[clk] + "-", color=col[clk], ms=3, linewidth=0.8,
+                       label=f"{mhz(clk)}, DC steps")
+        c.axhline(0, color=INK, linewidth=0.8, linestyle="--")
         for y in (-0.5, 0.5):
             c.axhline(y, color="#999999", linewidth=0.8, linestyle=":")
-        style(c, f"(c) DNL ({meth})", "Code", "DNL (LSB)")
-        style(d, f"(d) INL, endpoint fit ({meth})", "Code", "INL (LSB)")
+        c.legend(frameon=False, fontsize=8, loc="best")
+        style(c, "(c) INL in the linear range", "Code", "INL (LSB, straight-line fit)")
+        # (d) stray codes
+        for clk in clks:
+            s = sweeps[clk]
+            d.plot(s.v, 100 * s.stray, mk[clk], color=col[clk], ms=2.5, linestyle="none", label=f"ADC_CLK {mhz(clk)}")
+        d.set_xlim(0, self.vdd)
+        d.legend(frameon=False, fontsize=8, loc="upper left")
+        style(d, "(d) Stray codes", "ADC input (V)", "Periods > 3 codes from usual (%)")
         fig.tight_layout()
         fig.savefig(self.out / "fig9_adc.png")
         plt.close(fig)

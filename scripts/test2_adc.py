@@ -20,12 +20,14 @@ Stages (adaptive: time goes where the code changes)
              slope: 20 mV while the code sits still, down to 4 mV where it moves
              fast (about 6 codes per step). Stops once code 255 holds for two
              points. Gives the transfer curve, the window and rough offset/gain.
-  3 fine     at each ADC_CLK, 2 mV steps (the supply's own resolution) only
-             around the bottom and top transitions (offset and gain), and 6 mV
-             steps across the middle (INL shape). --full-fine for 2 mV throughout.
+  3 fine     at each ADC_CLK, 2 mV steps (the supply's own resolution) across the
+             linear range (code width near the ideal LSB: gain, offset, INL) and
+             6 mV outside it, where the code is compressed. --full-fine for 2 mV
+             throughout. (Bench 12/10: linear only from about 0.43 to 0.67 V;
+             below, the code flattens at ~66; above, it races to 255 by ~0.77 V.)
   4 density  (--density) DNL and INL by the code-density method: the scope's
-             WaveGen sweeps a 1597 Hz triangle a little past both ends of the
-             window into a HIGH-IMPEDANCE input (the buffer input). Each capture
+             WaveGen sweeps a 1597 Hz triangle across the linear range (+/- 10 mV)
+             into a HIGH-IMPEDANCE input (the buffer input). Each capture
              of 50 switching periods samples the whole range about twice, and the
              code of every period is counted. 100 hits per code: DNL to about
              0.1 LSB and INL to about 0.4 LSB. About 13 min per clock;
@@ -180,6 +182,7 @@ class Run:
         self.n = 0
         self.window = tuple(args.window) if args.window else None
         self.marks = None               # (V where codes start moving, V where 255 is reached)
+        self.linear = None              # (V, V) where the code width is near the ideal LSB
         self.last_overlap = 0.0
         self.last_vin = None
         self.counts = {"freeze": 0, "overlap_cleared": 0, "latched": 0}
@@ -189,7 +192,8 @@ class Run:
         meta = {"test": "test2_adc", "dry_run": self.dry,
                 "settings": {"VDD": VDD, "VDD_dmm": self.vdd_dmm, "PWM_CLK": PWM_CLK, "ADC_CLKS": self.args.clocks,
                              "KP": self.args.kp, "KI": KI, "SP": SP, "PERIODS": PERIODS,
-                             "window": self.window, "marks": self.marks, "hi_channel": self.hi_ch},
+                             "window": self.window, "marks": self.marks, "linear": self.linear,
+                             "hi_channel": self.hi_ch},
                 "events": self.counts,
                 "readout": "c = HI on + 1 (HI on) or LO off - 2 (HI off); code = 255 - c * 64 / Kp",
                 "instruments": {k: v.idn for k, v in self.b.items()}}
@@ -598,6 +602,16 @@ class Run:
         start = vv[np.nonzero(cc > lo_c + 0.5)[0][0]]
         top = vv[np.nonzero(cc >= hi_c - 0.5)[0][0]]
         self.marks = (float(start), float(top))
+        # linear range: local code width within 30 % of the ideal LSB (bench: about 0.43 to 0.67 V)
+        lsb = (self.vdd_dmm or VDD) / 256
+        w = np.full(len(vv), np.nan)
+        for i in range(1, len(vv) - 1):
+            dc = cc[i + 1] - cc[i - 1]
+            if dc > 0.5:
+                w[i] = (vv[i + 1] - vv[i - 1]) / dc
+        good = np.nonzero(np.isfinite(w) & (np.abs(w / lsb - 1) < 0.3))[0]
+        self.linear = (float(vv[good[0]]), float(vv[good[-1]])) if good.size >= 3 else self.marks
+        print(f"  linear range (code width near {lsb*1e3:.2f} mV): about {self.linear[0]:.3f} to {self.linear[1]:.3f} V")
         self.window = (float(max(0.0, start - WINDOW_PAD)), float(min(VDD, top + TOP_PAD)))
         print(f"  code {lo_c:.0f} at 0 V" + (f" (codes below {lo_c:.0f} never appear)" if lo_c > 0.5 else "") +
               f"; codes move from about {start:.3f} V and reach {hi_c:.0f} by {top:.3f} V")
@@ -605,27 +619,32 @@ class Run:
 
     def fine_points(self):
         a, b = self.window
-        if self.args.full_fine or not self.marks:
+        if self.args.full_fine or not self.linear:
             return np.arange(a, b + 1e-9, FINE_STEP)
-        s, t = self.marks
-        pts = list(np.arange(a, s + END_SPAN, FINE_STEP))                    # bottom transition
-        pts += list(np.arange(s + END_SPAN, t - END_SPAN, MID_STEP))         # middle
-        pts += list(np.arange(t - END_SPAN, b + 1e-9, FINE_STEP))            # top transition
+        l0, l1 = self.linear[0] - END_SPAN, self.linear[1] + END_SPAN
+        pts = list(np.arange(a, l0, MID_STEP))                  # compressed bottom: shape only
+        pts += list(np.arange(l0, l1, FINE_STEP))               # linear range: gain, offset, INL
+        pts += list(np.arange(l1, b + 1e-9, MID_STEP))          # compressed top: shape only
         return np.unique(np.round(pts, 4))
 
     def fine(self, clk):
         self.clk = clk
         pts = self.fine_points()
         print(f"\n--- Fine sweep {pts[0]:.3f} to {pts[-1]:.3f} V ({len(pts)} points: "
-              f"{'2 mV throughout' if self.args.full_fine or not self.marks else '2 mV at both ends, 6 mV in the middle'}),"
+              f"{'2 mV throughout' if self.args.full_fine or not self.linear else '2 mV across the linear range, 6 mV outside'}),"
               f" ADC_CLK {clk/1e6:g} MHz ---")
         self.gen.set_freq(1, clk)
         time.sleep(0.3)
         self.sweep_points(pts, "fine")
         self.set_input(self.window[0])
 
+    def density_window(self):
+        if self.linear:
+            return (max(0.0, self.linear[0] - 0.010), min(VDD, self.linear[1] + 0.010))
+        return self.window
+
     def density_setup(self):
-        a, b = self.window
+        a, b = self.density_window()
         self.set_input(0.0)
         self.sup.off(ADC_CH)
         self.adc_on = False
@@ -643,7 +662,7 @@ class Run:
 
     def density(self, clk):
         self.clk = clk
-        a, b = self.window
+        a, b = self.density_window()
         print(f"\n--- Code density, triangle {a:.3f} to {b:.3f} V, ADC_CLK {clk/1e6:g} MHz ---")
         self.gen.set_freq(1, clk)
         target = self.args.density_hits * 256 * 1.15
