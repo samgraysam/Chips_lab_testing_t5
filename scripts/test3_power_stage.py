@@ -35,7 +35,11 @@ back up in 20 % steps and repeats the point.
 
 Board: 44.2 uH inductor fitted (W7-W8 wire in), e-load on J5 (+) / J6 (-),
     JP9 open, OFF_DATA low (JP7 in, or supply output 2 left at 0 V).
-    Supply output 1 to J1/J2 (VDD 1.40 V, 1 A limit). DMM on the VOUT test point.
+    Supply output 1 to J1/J2 (VDD 1.40 V, 1 A current limit, no over-current trip).
+    DMM on the VOUT test point.
+--wire-out-start: power up with the W7-W8 wire out, and fit it when the script
+    asks (PWM_CLK running, duty frozen at 0: the low side holds VSW at 0 V and VOUT
+    is 0 V, so nothing flows). Use it if the high side is on at power-up.
     Generator CH1 -> J11 (ADC_CLK 5 MHz), CH2 -> J9 (PWM_CLK 20 MHz).
     Scope: CH1 HI_PWM, CH2 VSW, CH3 VOUT (AC-coupled by the script), CH4 the
     1.4V test point (VDD at the board). Spring ground tips at the nearest black
@@ -282,6 +286,11 @@ class Run:
         if i_set == 0 and i is not None and i > NOLOAD_I_MAX and self.running:
             raise Latched(f"VDD current {i*1e3:.0f} mA with no load (shoot-through?)")
 
+    def vsw_avg(self):
+        r = self.sc.q(":MEASure:VAVerage? CHANnel2", timeout_ms=5000)
+        v = bl.num(r)
+        return None if (v is None or abs(v) > 1e30) else v
+
     def vout_precheck(self, when):
         v = self.dmm.read()
         print(f"  VOUT {when}: {fmt(v, 1, 'V', 4)}")
@@ -290,8 +299,9 @@ class Run:
             self.event("precheck_warning", f"VOUT {v:.3f} V {when}")
             ask(f"VOUT is {v:.3f} V {when}: the high side looks ON while PWM_CLK is off.\n"
                 f"When the low side turns on, the output caps discharge through the inductor:\n"
-                f"peak about {v/Z0:.1f} A (undamped). Safer: stop now (q), remove the W7-W8 wire, rerun,\n"
-                f"and refit the wire once the duty is at 10 %.", self.dry, "c = continue anyway | q = stop")
+                f"peak about {v/Z0:.1f} A (undamped). Safer: stop now (q) and rerun with --wire-out-start\n"
+                f"(the script has you fit the wire once the low side holds VSW at 0 V).", self.dry,
+                "c = continue anyway | q = stop")
         return v
 
     def all_off(self):
@@ -307,16 +317,40 @@ class Run:
             ins._SIM_BUCK.update(running=False, sp=0)
 
     # ---------------- converter start ----------------
-    def start_converter(self, first_sp):
-        """VDD, ADC_CLK, GUI program with PID_FRZ held, PWM_CLK (duty 0), release -> first duty."""
-        self.sup.setup(VDD_CH, VDD, I_LIMIT, OVP)
+    def vdd_up(self):
+        """VDD on with current limiting only (no over-current trip): charging the board at power-up
+        tripped the protection on 12/11. Stops with the reason if VDD does not come up."""
+        self.sup.setup(VDD_CH, VDD, I_LIMIT, OVP, ocp=False)
         self.sup.on(VDD_CH)
         self.vdd_on = True
-        time.sleep(1.0)
+        for _ in range(6):                     # 1.5 s at most: a short would sit in the limit
+            time.sleep(0.25)
+            v, i = self.supply_avg(1)
+            if v is not None and v > VDD - VDD_DROP and (i is None or i < 0.95 * I_LIMIT):
+                print(f"  VDD up: {v:.3f} V, {fmt(i, 1e3, 'mA', 1)}")
+                return
+        trips = self.sup.tripped(VDD_CH)
+        self.sup.off(VDD_CH)
+        self.vdd_on = False
+        raise ins.BenchError(
+            f"VDD did not come up: {fmt(v, 1, 'V', 3)}, {fmt(i, 1e3, 'mA', 0)}"
+            + (f", {' and '.join(trips)} protection tripped" if trips else ", no protection tripped (in current limit)")
+            + ". With PWM_CLK off, a high side stuck on charges VOUT through the inductor at power-up. "
+              "Rerun with --wire-out-start (inductor wire out until the low side holds VSW at 0 V).")
+
+    def start_converter(self, first_sp):
+        """VDD, ADC_CLK, GUI program with PID_FRZ held, PWM_CLK (duty 0), release -> first duty."""
+        if self.args.wire_out_start:
+            ask("Remove the W7-W8 wire (inductor out) before VDD comes on.", self.dry)
+        self.vdd_up()
         self.guard()
         self.gen.on(1)
         time.sleep(0.3)
-        self.vout_precheck("with VDD and ADC_CLK on, PWM_CLK off")
+        if self.args.wire_out_start:
+            print(f"  VSW with VDD and ADC_CLK on, PWM_CLK off: {fmt(self.vsw_avg(), 1, 'V', 3)} "
+                  "(about VDD = high side on, about 0 V = low side on)")
+        else:
+            self.vout_precheck("with VDD and ADC_CLK on, PWM_CLK off")
         ask("GUI (v3.5, Board over USB):\n"
             "  1. Logic level OE ON.  ADC_CLK: Off / External.  PROG_CLK 1 MHz.  PROG_LOAD period 10 us.\n"
             "  2. OFF_EN HIGH (OFF_DATA low -> code 0).\n"
@@ -324,7 +358,10 @@ class Run:
             f"  4. Kp = {KP}, Ki = {KI}, Setpoint = {first_sp}: 'Send to shift register', then 'PROG_LOAD'.\n"
             "  5. LEAVE PID_FRZ HIGH for now (PWM_CLK is still off).", self.dry)
         self.sp = first_sp
-        self.vout_precheck("after the reset and programming, PWM_CLK still off")
+        if self.args.wire_out_start:
+            print(f"  VSW after the reset, PWM_CLK still off: {fmt(self.vsw_avg(), 1, 'V', 3)}")
+        else:
+            self.vout_precheck("after the reset and programming, PWM_CLK still off")
         self.gen.on(2)
         time.sleep(0.5)
         r = self.capture()
@@ -333,6 +370,15 @@ class Run:
         if (r.get("duty_meas") or 0) > 1.5:
             ask("HI_PWM is switching although PID_FRZ should be HIGH. Check PID_FRZ in the GUI.\n"
                 "If the duty is small (under 20 %) it is safe to carry on.", self.dry, "c = continue | q = stop")
+        if self.args.wire_out_start:
+            vsw = self.vsw_avg()
+            print(f"  VSW with PWM_CLK on, frozen: {fmt(vsw, 1, 'V', 3)}")
+            if vsw is not None and vsw > 0.1:
+                ask(f"VSW averages {vsw:.2f} V, not about 0 V: the low side is not holding the switch node low.\n"
+                    "Fitting the wire now would charge VOUT through the inductor.", self.dry,
+                    "c = fit it anyway | q = stop")
+            ask("Fit the W7-W8 wire now. The low side holds VSW at 0 V and VOUT is at 0 V, so no current flows.",
+                self.dry)
         if self.dry:
             ins._SIM_BUCK.update(running=True, sp=first_sp)
         ask(f"GUI: PID_FRZ LOW.  The duty steps from 0 to {duty_of(first_sp)*100:.1f} %.", self.dry)
@@ -377,8 +423,9 @@ class Run:
         print(f"\n  LATCHED ({reason}) at SP {self.sp}: powering down in the safe order.")
         self.event("latched", reason)
         self.all_off()
-        ask("Everything is off (e-load, clocks, VDD). Reset whatever else you need to (PYNQ, board).", self.dry,
-            "Enter = power back up | q = stop")
+        ask("Everything is off (e-load, clocks, VDD). Reset whatever else you need to (PYNQ, board)."
+            + (" The script will ask you to take the W7-W8 wire out before power-up." if self.args.wire_out_start else ""),
+            self.dry, "Enter = power back up | q = stop")
         self.start_converter(self.args.sps[0])
         self.climb_to(target_sp)
 
@@ -527,6 +574,8 @@ def main():
     ap.add_argument("--max-load", type=float, default=0.5, help="A (default 0.5)")
     ap.add_argument("--max-loss", type=float, default=MAX_LOSS, help="W in the chip before raising the load stops")
     ap.add_argument("--pts", type=int, default=PTS, help="scope points per channel (default 100000)")
+    ap.add_argument("--wire-out-start", action="store_true",
+                    help="power up with the W7-W8 wire out; fit it once PWM_CLK runs with the duty frozen at 0")
     ap.add_argument("--no-analyze", action="store_true")
     args = ap.parse_args()
     if any(abs(b - a) > MAX_SP_STEP for a, b in zip(args.sps, args.sps[1:])):
@@ -556,7 +605,7 @@ def main():
             run.end_converter()
         except Exception:  # noqa: BLE001
             pass
-    except ins.BenchError as e:
+    except (ins.BenchError, Latched) as e:
         print(f"\nSTOPPED: {e}")
         run.end_converter()
     finally:

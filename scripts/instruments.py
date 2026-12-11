@@ -311,12 +311,15 @@ class _Driver:
 class Supply(_Driver):
     role = "supply"
 
-    def setup(self, ch, volts, ilimit, ovp):
+    def setup(self, ch, volts, ilimit, ovp, ocp=True):
+        """ocp=True: over-current protection turns the output off at the limit.
+        ocp=False: the output only limits its current (constant-current mode)."""
         s = f"(@{ch})"
         self.w(f"OUTP OFF,{s}")
+        self.w(f"OUTP:PROT:CLE {s}")          # a tripped protection keeps the output off until cleared
         self.w(f"VOLT:PROT {ovp},{s}")
         self.w(f"CURR {ilimit},{s}")
-        self.w(f"CURR:PROT:STAT ON,{s}")
+        self.w(f"CURR:PROT:STAT {'ON' if ocp else 'OFF'},{s}")
         self.w(f"VOLT {volts},{s}")
         self.check(f"setting output {ch}")
 
@@ -331,6 +334,15 @@ class Supply(_Driver):
 
     def read(self, ch):
         return (bl.num(self.q(f"MEAS:VOLT? (@{ch})")), bl.num(self.q(f"MEAS:CURR? (@{ch})")))
+
+    def tripped(self, ch):
+        """Which protection (if any) has turned the output off."""
+        out = []
+        for name, cmd in (("over-current", f"CURR:PROT:TRIP? (@{ch})"), ("over-voltage", f"VOLT:PROT:TRIP? (@{ch})")):
+            r = self.q(cmd)
+            if r is not None and bl.num(r):
+                out.append(name)
+        return out
 
 
 class Generator(_Driver):
